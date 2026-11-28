@@ -40,6 +40,7 @@
 - `settings_update_base`, `settings_remove_base`, `settings_project_files`, `project_info`, `open_panel`.
 - `designer_dump`, `designer_check`, `designer_load`, `designer_status` — вивантаження конфігурації в XML, синтакс-контроль,
   завантаження в копію. Пароль бази Міст підставляє сам: **не проси його в користувача й не запускай `1cv8` напряму**.
+- `testrunner_setup(base)` — перемкнути тест-ранер YaXUnit (`yaxunit-runner`) на базу; потім перезапустити сесію агента.
 
 Правила:
 - **Пароль до бази не питай і не передавай** — користувач вводить його в Пульті.

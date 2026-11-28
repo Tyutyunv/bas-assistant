@@ -30,6 +30,7 @@ MCP-сервер `bridge/bas_bridge.py`. Підключається до баз�
 | `designer_check` | Синтакс-контроль модулів платформою (`/CheckModules`, режими з білого списку) |
 | `designer_load` | Завантажити XML у копію (повністю або вибрані файли), за потреби `/UpdateDBCfg`; лише `config_access: load` |
 | `designer_status` | Стан тривалої операції Конфігуратора |
+| `testrunner_setup` | Налаштувати тест-ранер YaXUnit (`yaxunit-runner`) під базу: `yaxunit-runner-<id>.yml` без пароля, база стає активною, запис у `.mcp.json` запускається через Міст (`bridge/bas_testrunner.py`), який передає пароль через змінну середовища. Активну базу видно в `base_info`, `project_info`, `settings_get` |
 
 Захист:
 - база має бути в конфігу з `"copy": true`, інакше відмова;

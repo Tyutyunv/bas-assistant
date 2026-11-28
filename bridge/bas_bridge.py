@@ -405,6 +405,9 @@ async def base_info(base: str) -> dict:
     try:
         _, db = allowed_base(base)
         res = await _run(_base_info, base, db)
+        trs = _testrunner_status()
+        res["testrunner"] = {"active_base": trs.get("active", ""), "this_base_active": trs.get("active") == base,
+                             "config": trs.get("configs", {}).get(base, "")}
         audit({"tool": "base_info", "base": base})
         return res
     except Exception as e:  # noqa: BLE001
@@ -540,6 +543,10 @@ async def project_info(base: str) -> dict:
         res["xml_dump"] = str(Path(v["project_dir"]) / "src" / "cf") if v["project_dir"] else ""
         res["designer_tools"] = ("Вивантаження / перевірка / завантаження конфігурації — designer_dump, designer_check, "
                                  "designer_load (пароль бази Міст підставляє сам; не просіть його й не запускайте 1cv8 напряму).")
+        trs = _testrunner_status()
+        res["testrunner"] = {"active_base": trs.get("active", ""), "this_base_active": trs.get("active") == base,
+                             "config": trs.get("configs", {}).get(base, ""),
+                             "hint": "Тести YaXUnit (yaxunit-runner) — під активну базу; перемкнути: testrunner_setup(base)."}
         if not v["project_dir"]:
             res["hint"] = "Робочу папку не задано: settings_update_base(base, {\"project_dir\": \"...\"})."
         audit({"tool": "project_info", "base": base})
@@ -569,6 +576,13 @@ def _change(base: str, changes: dict, is_new: bool) -> dict:
         bc.save_registry(cfg, path, reg)
         bc.save(cfg, path)
     res = {"base": base, "applied": safe}
+    if safe:  # YAML тест-ранера для бази — лише якщо база вже може його мати (копія, load, робоча папка)
+        try:
+            import bas_testrunner as tr
+            tr.check(cfg, reg, base)
+            res["testrunner_config"] = tr.write_config(cfg, path, reg, base)
+        except Exception:  # noqa: BLE001
+            pass
     if risky:
         req = bc.add_request(cfg, path, base, risky, why)
         res.update({"needs_approval": risky, "request": req["id"],
@@ -604,7 +618,8 @@ async def settings_get() -> dict:
                 "bases": [bc.base_view(cfg, reg, b) for b in cfg["bases"]],
                 "registry_only": [d["id"] for d in reg["databases"] if d["id"] not in cfg["bases"]],
                 "servers": cfg["servers"], "limits": cfg["limits"],
-                "pending_requests": [r for r in bc.load_requests(cfg, path) if r["status"] == "pending"]}
+                "pending_requests": [r for r in bc.load_requests(cfg, path) if r["status"] == "pending"],
+                "testrunner": _testrunner_status()}
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
@@ -869,6 +884,52 @@ async def designer_status(job: str = "", wait: int = 60) -> dict:
     if not j:
         return {"error": f"операції '{job}' немає (Міст міг перезапуститися — запустіть знову)"}
     return await _designer_wait(j, wait)
+
+
+# ───────────────────────────── тест-ранер YaXUnit ─────────────────────────────
+
+def _python() -> str:
+    exe = Path(sys.executable)
+    return str(exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe)
+
+
+@mcp.tool()
+async def testrunner_setup(base: str, activate: bool = True, config_dir: str = "") -> dict:
+    """Налаштувати тест-ранер YaXUnit (MCP yaxunit-runner) під базу асистента: створити
+    <config_dir>/yaxunit-runner-<base>.yml (без пароля), зробити базу активною для тест-ранера й перевести
+    запис yaxunit-runner у .mcp.json проєктів на запуск через Міст (пароль Міст передає сам, у файли не пише).
+    Потрібні: база-копія, config_access = load, робоча папка project_dir. Після виклику — перезапустити
+    сесію агента, щоб тест-ранер стартував з новою базою. config_dir — каталог YAML (запамʼятовується)."""
+    try:
+        import bas_testrunner as tr
+        cfg, path, reg = _settings_ctx()
+        tr.check(cfg, reg, base)
+        if config_dir:
+            cfg.setdefault("testrunner", {})["config_dir"] = config_dir
+        if activate:
+            cfg.setdefault("testrunner", {})["active"] = base
+        if config_dir or activate:
+            bc.save(cfg, path)
+        res = {"base": base, "config": tr.write_config(cfg, path, reg, base)}
+        res["mcp_json"] = tr.wire(cfg, path, reg, _python())
+        res["testrunner"] = tr.status(cfg, path, reg)
+        if not res["mcp_json"]:
+            res["hint"] = ("У відомих .mcp.json немає сервера yaxunit-runner. Додайте його (java -jar mcp-yaxunit-runner-*.jar) "
+                           "у .mcp.json проєкту й викличте testrunner_setup ще раз.")
+        res["message"] = "Перезапустіть сесію агента, щоб тест-ранер підхопив базу «" + base + "»."
+        audit({"tool": "testrunner_setup", "base": base, "activate": activate})
+        return res
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+def _testrunner_status() -> dict:
+    try:
+        import bas_testrunner as tr
+        cfg, path, reg = _settings_ctx()
+        return tr.status(cfg, path, reg)
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)}
 
 
 if __name__ == "__main__":

@@ -1,0 +1,508 @@
+"""BAS Асистент — «Пульт»: вікно налаштувань, журналу й підтвердження запитів.
+
+Нативне вікно (pywebview + WebView2), інтерфейс — ui/index.html, звʼязок із Python — через js_api.
+Мережевих портів не відкриває. Усе, що робиться тут, — дії людини (зокрема підтвердження запитів асистента).
+
+Запуск: pythonw panel.py [--page=requests]
+"""
+from __future__ import annotations
+
+import csv
+import ctypes
+import datetime as dt
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import winreg
+from pathlib import Path
+
+import webview
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "bridge"))
+import bas_config as bc  # noqa: E402
+import bas_project  # noqa: E402
+
+BRIDGE = ROOT / "bridge" / "bas_bridge.py"
+EXEC_EPF = ROOT / "bridge" / "epf" / "build" / "BASAssistantExec.epf"
+UI = HERE / "ui" / "index.html"
+CONNECTOR_CLSID = "{181E893D-73A4-4722-B61D-D604B3D67D47}"
+NO_WINDOW = 0x08000000
+VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() if (ROOT / "VERSION").exists() else "dev"
+
+
+def python_exe() -> str:
+    exe = Path(sys.executable)
+    return str(exe.with_name("python.exe")) if exe.name.lower() == "pythonw.exe" else str(exe)
+
+
+def ok(**kw) -> dict:
+    return {"ok": True, **kw}
+
+
+def fail(e) -> dict:
+    return {"ok": False, "error": str(e)}
+
+
+class Api:
+    def __init__(self, page: str = "bases") -> None:
+        self._window = None
+        self._page = page
+        self._jobs: dict[str, dict] = {}
+
+    # ───── загальне ─────
+    def _ctx(self):
+        cfg, path = bc.load()
+        return cfg, path, bc.load_registry(cfg, path)
+
+    def start_page(self) -> str:
+        return self._page
+
+    def state(self) -> dict:
+        try:
+            cfg, path, reg = self._ctx()
+            last = {}
+            for ev in bc.read_journal(cfg, path, 5000):
+                b = ev.get("base")
+                if b and ev.get("ts", "") > last.get(b, ""):
+                    last[b] = ev["ts"]
+            bases = []
+            for bid in cfg["bases"]:
+                v = bc.base_view(cfg, reg, bid)
+                v["last"] = last.get(bid, "")
+                bases.append(v)
+            unlinked = [{k: d.get(k, "") for k in ("id", "name", "type", "path", "server", "ref", "user")}
+                        for d in reg["databases"] if d["id"] not in cfg["bases"]]
+            pending = [r for r in bc.load_requests(cfg, path) if r["status"] == "pending"]
+            return ok(config=str(path), data_dir=str(bc.data_dir(cfg, path)), bases=bases, unlinked=unlinked,
+                      servers=cfg["servers"], pending=len(pending), version=VERSION,
+                      default_v8path=bc.default_v8path(reg))
+        except Exception as e:  # noqa: BLE001
+            return fail(f"Не вдалося прочитати налаштування: {e}")
+
+    # ───── перевірка підключення ─────
+    def _probe(self, db: dict) -> dict:
+        try:
+            p = subprocess.run([python_exe(), "-E", str(HERE / "probe.py")], input=json.dumps(db, ensure_ascii=False).encode("utf-8"),
+                               capture_output=True, timeout=180, creationflags=NO_WINDOW)
+            out = p.stdout.decode("utf-8", "replace").strip()
+            if not out:
+                return fail(p.stderr.decode("utf-8", "replace")[-800:] or "перевірка не повернула результату")
+            return json.loads(out)
+        except subprocess.TimeoutExpired:
+            return fail("1С не відповіла за 3 хвилини")
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+
+    def _db(self, reg: dict, bid: str) -> dict | None:
+        d = next((x for x in reg["databases"] if x["id"] == bid), None)
+        return {**d, "v8path": d.get("v8path") or bc.default_v8path(reg)} if d else None
+
+    def test_base(self, bid: str) -> dict:
+        cfg, path, reg = self._ctx()
+        db = self._db(reg, bid)
+        if not db:
+            return fail("бази немає в реєстрі підключень")
+        res = self._probe(db)
+        if res.get("ok") and bid in cfg["bases"]:
+            res["checked"] = dt.datetime.now().isoformat(timespec="seconds")
+            cfg["bases"][bid]["info"] = {k: res.get(k) for k in ("config", "synonym", "version", "platform", "compatibility", "forms", "checked")}
+            bc.save(cfg, path)
+        return res
+
+    def test_new(self, form: dict) -> dict:
+        cfg, path, reg = self._ctx()
+        old = self._db(reg, form.get("id") or "") or {}
+        db = {"id": form.get("id") or "new", "type": form.get("type", "file"), "path": form.get("path", ""),
+              "server": form.get("server", ""), "ref": form.get("ref", ""), "user": form.get("user", ""),
+              "password": form.get("password") or old.get("password", ""),
+              "v8path": form.get("v8path") or old.get("v8path") or bc.default_v8path(reg)}
+        return self._probe(db)
+
+    # ───── бази (дії людини — застосовуються одразу) ─────
+    def save_base(self, form: dict) -> dict:
+        try:
+            bid = str(form.get("id", "")).strip().lower()
+            cfg, path, reg = self._ctx()
+            is_new = bool(form.get("is_new"))
+            fields = bc.REG_FIELDS + bc.PROF_FIELDS + bc.DEV_FIELDS
+            bc.validate({k: v for k, v in form.items() if k in fields}, bid if is_new else None)
+            if is_new and bid in cfg["bases"]:
+                return fail(f"База «{bid}» уже підключена до асистента.")
+            if form.get("copy") is not True:
+                return fail("Асистент працює лише з копіями. Підтвердіть, що це копія бази.")
+            if form.get("type") == "file" and not form.get("path"):
+                return fail("Вкажіть каталог бази.")
+            if form.get("type") == "server":
+                if not form.get("server") or not form.get("ref"):
+                    return fail("Вкажіть сервер 1С та імʼя бази на сервері.")
+                if form["server"].lower() not in [s.lower() for s in cfg["servers"]] and not form.get("allow_server"):
+                    return fail(f"Сервер «{form['server']}» ще не дозволений. Поставте позначку, що на ньому лише копії.")
+            ch = {k: form[k] for k in fields if k in form}
+            if not ch.get("password"):
+                ch.pop("password", None)
+            bc.apply(cfg, reg, bid, ch)
+            if form.get("info"):
+                cfg["bases"][bid]["info"] = form["info"]
+            bc.save_registry(cfg, path, reg)
+            bc.save(cfg, path)
+            bc.append_journal({"tool": "panel_save_base", "base": bid, "changes": {k: v for k, v in ch.items() if k != "password"}})
+            return ok()
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+
+    def remove_base(self, bid: str) -> dict:
+        cfg, path, _ = self._ctx()
+        if bc.remove(cfg, bid):
+            bc.save(cfg, path)
+            bc.append_journal({"tool": "panel_remove_base", "base": bid})
+        return ok()
+
+    def browse_folder(self) -> str:
+        kind = getattr(getattr(webview, "FileDialog", None), "FOLDER", None) or webview.FOLDER_DIALOG
+        res = self._window.create_file_dialog(kind)
+        return res[0] if res else ""
+
+    def open_path(self, p: str) -> dict:
+        if p and Path(p).exists():
+            os.startfile(p)  # noqa: S606 — відкрити каталог у провіднику
+            return ok()
+        return fail("каталогу немає")
+
+    # ───── дії з базою: Конфігуратор, 1С, вивантаження, файли проєкту ─────
+    def _v8_args(self, db: dict) -> list[str]:
+        exe = str(Path(db["v8path"]) / "1cv8.exe")
+        conn = ["/S", f'{db["server"]}\\{db["ref"]}'] if db.get("type") == "server" else ["/F", db["path"]]
+        auth = (["/N", db["user"]] if db.get("user") else []) + (["/P", db["password"]] if db.get("password") else [])
+        return [exe, *conn, *auth]
+
+    def launch(self, bid: str, mode: str) -> dict:
+        cfg, path, reg = self._ctx()
+        db = self._db(reg, bid)
+        if not db or not cfg["bases"].get(bid, {}).get("copy"):
+            return fail("база не підтверджена як копія")
+        if mode not in ("DESIGNER", "ENTERPRISE"):
+            return fail("невідомий режим")
+        args = self._v8_args(db)
+        subprocess.Popen([args[0], mode, *args[1:]], close_fds=True)
+        bc.append_journal({"tool": "panel_launch", "base": bid, "mode": mode})
+        return ok()
+
+    def dump_config(self, bid: str) -> dict:
+        """Вивантаження конфігурації в XML (у фоні); стан — через job_status."""
+        cfg, path, reg = self._ctx()
+        db = self._db(reg, bid)
+        v = bc.base_view(cfg, reg, bid)
+        if not db or not v["copy"]:
+            return fail("база не підтверджена як копія")
+        if v["config_access"] == "none":
+            return fail("для цієї бази роботу з конфігурацією вимкнено (Доступ → Конфігурація)")
+        if not v["project_dir"]:
+            return fail("спершу вкажіть робочу папку проєкту (вкладка «Розробка»)")
+        out = Path(v["project_dir"]) / "src" / "cf"
+        out.mkdir(parents=True, exist_ok=True)
+        log = Path(v["project_dir"]) / "dump.log"
+        args = self._v8_args(db)
+        cmd = [args[0], "DESIGNER", *args[1:], "/DisableStartupDialogs", "/DumpConfigToFiles", str(out), "/Out", str(log)]
+        job = {"id": f"dump-{bid}", "state": "running", "started": dt.datetime.now().isoformat(timespec="seconds"), "dir": str(out)}
+        self._jobs[job["id"]] = job
+
+        def run():
+            try:
+                p = subprocess.run(cmd, capture_output=True, timeout=3600)
+                text = log.read_text(encoding="utf-8-sig", errors="replace") if log.exists() else ""
+                job.update(state="done" if p.returncode == 0 else "error", log=text[-2000:], code=p.returncode)
+            except Exception as e:  # noqa: BLE001
+                job.update(state="error", log=str(e))
+            bc.append_journal({"tool": "panel_dump_config", "base": bid, "result": job["state"]})
+
+        threading.Thread(target=run, daemon=True).start()
+        return ok(job=job["id"])
+
+    def job_status(self, jid: str) -> dict:
+        return self._jobs.get(jid) or {"state": "unknown"}
+
+    def generate_project(self, bid: str) -> dict:
+        try:
+            cfg, path, reg = self._ctx()
+            return ok(**bas_project.generate(cfg, path, reg, bid, python_exe(), BRIDGE))
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+
+    # ───── запити асистента на дозвіл ─────
+    def requests(self) -> dict:
+        cfg, path, reg = self._ctx()
+        reqs = sorted(bc.load_requests(cfg, path), key=lambda r: r["ts"], reverse=True)
+        for r in reqs:
+            r["is_new_base"] = not cfg["bases"].get(r["base"], {}).get("copy")
+            r["current"] = bc.base_view(cfg, reg, r["base"]) if r["base"] in cfg["bases"] else {}
+        return ok(requests=reqs[:100])
+
+    def resolve_request(self, rid: str, approve: bool, extra: dict | None = None) -> dict:
+        try:
+            extra = {k: v for k, v in (extra or {}).items() if v not in ("", None) and k in ("password", "user")}
+            return ok(request=bc.resolve_request(rid, bool(approve), extra))
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+
+    # ───── журнал ─────
+    def log(self, limit: int = 2000) -> dict:
+        try:
+            cfg, path = bc.load()
+            return ok(events=bc.read_journal(cfg, path, limit), files=[str(f) for f in bc.journal_files(cfg, path)])
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e), "events": []}
+
+    def export_log(self) -> dict:
+        kind = getattr(getattr(webview, "FileDialog", None), "SAVE", None) or webview.SAVE_DIALOG
+        res = self._window.create_file_dialog(kind, save_filename=f"BAS-Асистент-журнал-{dt.date.today()}.csv")
+        if not res:
+            return {"ok": False}
+        p = res if isinstance(res, str) else res[0]
+        cfg, path = bc.load()
+        with open(p, "w", encoding="utf-8-sig", newline="") as f:  # BOM — щоб Excel відкрив кирилицю
+            w = csv.writer(f, delimiter=";")
+            w.writerow(["Час", "База", "Дія", "Код / запит", "Результат", "Помилка"])
+            for e in bc.read_journal(cfg, path, 100000):
+                w.writerow([e.get("ts", ""), e.get("base", ""), e.get("tool", ""), e.get("code") or e.get("query") or e.get("object", ""),
+                            e.get("result") or e.get("rows", ""), e.get("error", "")])
+        return ok(path=p)
+
+    # ───── налаштування: каталог даних, сервери, ліміти ─────
+    def settings(self) -> dict:
+        cfg, path = bc.load()
+        return ok(config=str(path), data_dir=str(bc.data_dir(cfg, path)), registry=str(bc.registry_path(cfg, path)),
+                  servers=cfg["servers"], limits=cfg["limits"], has_data_dir=bool(cfg.get("data_dir")),
+                  install_dir=str(ROOT), version=VERSION)
+
+    def save_settings(self, form: dict) -> dict:
+        try:
+            cfg, path = bc.load()
+            servers = [s.strip() for s in form.get("servers", []) if s.strip()]
+            cfg["servers"] = list(dict.fromkeys(servers))
+            lim = form.get("limits") or {}
+            cfg["limits"] = {"rows": max(1, min(int(lim.get("rows", 200)), 5000)),
+                             "cell_chars": max(50, min(int(lim.get("cell_chars", 500)), 20000))}
+            bc.save(cfg, path)
+            bc.append_journal({"tool": "panel_settings", "servers": cfg["servers"], "limits": cfg["limits"]})
+            return ok()
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+
+    def move_data_dir(self, new_dir: str) -> dict:
+        """Переносить налаштування, журнал і запити в новий каталог даних і перепідключає агентів."""
+        try:
+            new = Path(new_dir)
+            cfg, path = bc.load()
+            old_data = bc.data_dir(cfg, path)
+            if cfg.get("data_dir") and new.resolve() == old_data.resolve():
+                return fail("це вже поточний каталог даних")
+            new.mkdir(parents=True, exist_ok=True)
+            new_cfg = json.loads(json.dumps(cfg))
+            new_cfg["data_dir"] = str(new)
+            reg_old = bc.registry_path(cfg, path)
+            if reg_old.name == "bases.json" and reg_old.parent.resolve() == old_data.resolve():
+                bc.write_json(new / "bases.json", bc.read_json(reg_old, {"databases": []}))
+                new_cfg["registry"] = str(new / "bases.json")
+            months: dict[str, list[str]] = {}
+            for e in sorted(bc.read_journal(cfg, path, 10**7), key=lambda x: x.get("ts", "")):
+                months.setdefault(e.get("ts", "")[:7] or "unknown", []).append(json.dumps(e, ensure_ascii=False))
+            (new / "journal").mkdir(exist_ok=True)
+            for m, lines in months.items():
+                f = new / "journal" / f"{m}.jsonl"
+                existing = set(f.read_text(encoding="utf-8").splitlines()) if f.exists() else set()
+                with open(f, "a", encoding="utf-8") as fh:
+                    for ln in lines:
+                        if ln not in existing:
+                            fh.write(ln + "\n")
+            reqs = bc.load_requests(cfg, path)
+            if reqs:
+                bc.write_json(new / "requests.json", reqs)
+            new_path = new / "config.json"
+            bc.write_json(new_path, new_cfg, new / "backups")
+            if path.exists() and path.resolve() != new_path.resolve():
+                bc.write_json(path, {"moved_to": str(new_path), "note": "Налаштування BAS Асистента перенесено"}, new / "backups")
+            bc.write_json(bc.LOCATION_FILE, {"config": str(new_path)})
+            os.environ["BAS_ASSISTANT_CONFIG"] = str(new_path)
+            reconnected = self._reconnect_all()
+            bc.append_journal({"tool": "panel_move_data_dir", "from": str(old_data), "to": str(new)})
+            return ok(config=str(new_path), reconnected=reconnected)
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+
+    # ───── агенти ─────
+    def _spec(self) -> dict:
+        return bc.server_spec(python_exe(), BRIDGE, bc.config_path())
+
+    def agents(self) -> dict:
+        cfg, path = bc.load()
+        spec, out = self._spec(), []
+        for t in bc.agent_targets(cfg):
+            err = ""
+            try:
+                e = bc.agent_entry(t)
+            except Exception as ex:  # noqa: BLE001
+                e, err = None, f"не вдалося прочитати файл: {ex}"
+            current = bool(e) and (e.get("args") or [None])[-1:] == spec["args"][-1:] \
+                and (e.get("env") or {}).get("BAS_ASSISTANT_CONFIG") == spec["env"]["BAS_ASSISTANT_CONFIG"]
+            out.append({"id": t["id"], "app": t["app"], "project": t.get("project", ""), "file": str(t["file"]),
+                        "installed": t["installed"], "connected": bool(e), "current": current, "error": err})
+        manual = json.dumps({"mcpServers": {bc.SERVER_NAME: spec}}, ensure_ascii=False, indent=2)
+        return ok(targets=out, manual=manual)
+
+    def agent_connect(self, tid: str) -> dict:
+        cfg, path = bc.load()
+        t = next((x for x in bc.agent_targets(cfg) if x["id"] == tid), None)
+        if not t:
+            return fail("невідомий агент")
+        try:
+            bc.agent_connect(t, self._spec(), bc.data_dir(cfg, path) / "backups")
+            bc.append_journal({"tool": "panel_agent_connect", "agent": tid})
+            return ok()
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+
+    def agent_disconnect(self, tid: str) -> dict:
+        cfg, path = bc.load()
+        t = next((x for x in bc.agent_targets(cfg) if x["id"] == tid), None)
+        if not t:
+            return fail("невідомий агент")
+        bc.agent_disconnect(t, bc.data_dir(cfg, path) / "backups")
+        bc.append_journal({"tool": "panel_agent_disconnect", "agent": tid})
+        return ok()
+
+    def _reconnect_all(self) -> list[str]:
+        cfg, path = bc.load()
+        done = []
+        for t in bc.agent_targets(cfg):
+            try:
+                if bc.agent_entry(t):
+                    bc.agent_connect(t, self._spec(), bc.data_dir(cfg, path) / "backups")
+                    done.append(t["app"] + (f" ({t['project']})" if t.get("project") else ""))
+            except Exception:  # noqa: BLE001
+                pass
+        return done
+
+    def add_project(self) -> dict:
+        folder = self.browse_folder()
+        if not folder:
+            return {"ok": False}
+        cfg, path = bc.load()
+        if folder not in cfg["agents"]["projects"]:
+            cfg["agents"]["projects"].append(folder)
+            bc.save(cfg, path)
+        return ok()
+
+    def remove_project(self, folder: str) -> dict:
+        cfg, path = bc.load()
+        if folder in cfg["agents"]["projects"]:
+            cfg["agents"]["projects"].remove(folder)
+            bc.save(cfg, path)
+        return ok()
+
+    # ───── стан системи ─────
+    def health(self) -> dict:
+        checks = []
+
+        def add(st, name, text, fix=None):
+            checks.append({"st": st, "name": name, "text": text, "fix": fix})
+
+        try:
+            cfg, path = bc.load()
+            reg = bc.load_registry(cfg, path)
+            add("ok" if path.exists() else "warn", "Налаштування асистента",
+                str(path) if path.exists() else f"Файлу ще немає — зʼявиться після додавання першої бази ({path})")
+            pending = len([r for r in bc.load_requests(cfg, path) if r["status"] == "pending"])
+            if pending:
+                add("warn", "Запити асистента", f"Чекають вашого рішення: {pending}", {"action": "goto", "arg": "requests", "label": "Переглянути"})
+        except Exception as e:  # noqa: BLE001
+            add("err", "Налаштування асистента", f"Файл пошкоджено: {e}")
+            cfg, reg = {"bases": {}}, {"databases": []}
+
+        v8 = bc.default_v8path(reg)
+        if v8 and (Path(v8) / "1cv8.exe").exists():
+            add("ok", "Платформа 1С / BAS", v8)
+        else:
+            add("err", "Платформа 1С / BAS", "Не знайдено 1cv8.exe. Встановіть платформу або вкажіть шлях у налаштуваннях бази.")
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{CONNECTOR_CLSID}\InprocServer32") as k:
+                dll = winreg.QueryValue(k, None)
+            if not Path(dll).exists():
+                add("err", "COM-компонента (comcntr.dll)", f"Зареєстрована, але файлу немає: {dll}.", {"action": "register_com", "label": "Зареєструвати"})
+            elif v8 and Path(dll).parent.resolve() != Path(v8).resolve():
+                add("warn", "COM-компонента (comcntr.dll)", f"Зареєстрована інша версія: {dll}. Працює, але краще зареєструвати з {v8}.",
+                    {"action": "register_com", "label": "Зареєструвати поточну"})
+            else:
+                add("ok", "COM-компонента (comcntr.dll)", dll)
+        except OSError:
+            add("err", "COM-компонента (comcntr.dll)", "Не зареєстрована — асистент не зможе підключатися до баз.",
+                {"action": "register_com", "label": "Зареєструвати"})
+
+        missing = [m for m in ("mcp", "win32com", "comtypes") if importlib.util.find_spec(m) is None]
+        add("err" if missing else "ok", "Python і бібліотеки",
+            f"Бракує: {', '.join(missing)} — запустіть install.ps1 ще раз" if missing else f"Python {sys.version.split()[0]}, mcp, pywin32, comtypes")
+        add("ok" if EXEC_EPF.exists() else "err", "Обробка-виконавець",
+            "BASAssistantExec.epf на місці" if EXEC_EPF.exists() else f"Немає {EXEC_EPF} — без неї не працює зміна даних")
+
+        if any(d.get("type") == "server" for d in reg.get("databases", []) if d["id"] in cfg.get("bases", {})):
+            for svc in self._services():
+                add("ok" if svc["running"] else "warn", f"Служба «{svc['display']}»", "Працює" if svc["running"] else "Зупинена — серверні бази зараз недоступні.",
+                    None if svc["running"] else {"action": "start_service", "arg": svc["name"], "label": "Запустити службу"})
+
+        ag = [t for t in self.agents()["targets"] if t["connected"]]
+        if not ag:
+            add("warn", "Агенти", "Асистент не підключений до жодного агента (Claude, Cursor, OpenCode…).", {"action": "goto", "arg": "agents", "label": "Підключити"})
+        else:
+            stale = [t["app"] for t in ag if not t["current"]]
+            add("warn" if stale else "ok", "Агенти", ", ".join(sorted({t["app"] for t in ag}))
+                + (f". Застарілі налаштування: {', '.join(stale)}" if stale else ""),
+                {"action": "goto", "arg": "agents", "label": "Виправити"} if stale else None)
+        return {"checks": checks}
+
+    def _services(self) -> list[dict]:
+        import win32service
+        out = []
+        scm = win32service.OpenSCManager(None, None, win32service.SC_MANAGER_ENUMERATE_SERVICE)
+        try:
+            for name, display, status in win32service.EnumServicesStatus(scm, win32service.SERVICE_WIN32, win32service.SERVICE_STATE_ALL):
+                n = name.lower()
+                if (n == "mssqlserver" or n.startswith("mssql$") or n.startswith("postgresql")
+                        or re.match(r"(1c:enterprise|baf) .*server agent", n)):
+                    out.append({"name": name, "display": display, "running": status[1] == win32service.SERVICE_RUNNING})
+        finally:
+            win32service.CloseServiceHandle(scm)
+        return out
+
+    def fix(self, action: str, arg: str = "") -> dict:
+        """Дії з правами адміністратора — через стандартний запит Windows (UAC)."""
+        if action == "start_service":
+            if not re.fullmatch(r"[\w$ .:()-]+", arg or ""):
+                return fail("некоректне імʼя служби")
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "net", f'start "{arg}"', None, 0)
+        elif action == "register_com":
+            cfg, path, reg = self._ctx()
+            dll = Path(bc.default_v8path(reg)) / "comcntr.dll"
+            if not dll.exists():
+                return fail(f"немає {dll}")
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "regsvr32", f'/s "{dll}"', None, 0)
+        else:
+            return fail("невідома дія")
+        return ok() if rc > 32 else fail("дію скасовано або відмовлено")
+
+
+def main() -> None:
+    page = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--page=")), "bases")
+    api = Api(page)
+    win = webview.create_window("BAS Асистент — Пульт", url=str(UI), js_api=api, width=1240, height=800, min_size=(940, 580))
+    api._window = win
+    webview.start(private_mode=False, storage_path=str(bc.APP_DIR / "webview"))
+
+
+if __name__ == "__main__":
+    main()

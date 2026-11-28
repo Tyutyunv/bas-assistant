@@ -1,0 +1,524 @@
+"""BAS Асистент — спільна логіка налаштувань (Міст, Пульт, інсталятор).
+
+Файли:
+  config.json   — профілі баз (доступ, розробка, правила), дозволені сервери, каталог даних;
+  bases.json    — реєстр підключень (формат .v8-project.json: шлях/сервер, користувач, пароль, платформа);
+  journal/      — журнал дій (РРРР-ММ.jsonl);
+  requests.json — запити асистента на розширення прав, які людина підтверджує в Пульті.
+
+Принцип: з чату можна все, що ЗМЕНШУЄ або не змінює права. Усе, що розширює доступ
+(позначка «копія», зміна даних, підтвердження «не питати», рівень роботи з конфігурацією, розширення,
+новий сервер, інший шлях/сервер бази), стає запитом і застосовується лише після кліку людини в Пульті.
+Так агент не може сам собі видати права — навіть якщо дані в базі чи файл «попросять» його про це.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import uuid
+from pathlib import Path
+
+APP_DIR = Path(os.environ.get("BAS_ASSISTANT_HOME") or Path(os.environ.get("APPDATA", str(Path.home()))) / "BAS-Assistant")
+LOCATION_FILE = APP_DIR / "location.json"  # {"config": "<шлях до config.json>"} — де шукати налаштування за замовчуванням
+
+ACCESS = ("read", "data")
+CONFIRM = ("each", "none")
+CONFIG_ACCESS = ("none", "read", "edit", "load")
+APPROACHES = ("config", "extension", "external")
+
+REG_FIELDS = ("name", "type", "path", "server", "ref", "user", "password", "v8path")
+PROF_FIELDS = ("copy", "access", "confirm", "config_access", "extensions", "note", "rules")
+DEV_FIELDS = ("project_dir", "approach", "prefix", "marker_begin", "marker_end", "checks", "commit_before")
+CONN_FIELDS = ("type", "path", "server", "ref")  # зміна будь-якого = інша база → потрібне підтвердження
+
+DEFAULT_PROFILE = {"copy": False, "access": "read", "confirm": "each", "config_access": "read", "extensions": False,
+                   "note": "", "rules": "", "dev": {}}
+DEFAULT_DEV = {"project_dir": "", "approach": "config", "prefix": "", "marker_begin": "", "marker_end": "",
+               "checks": {"bsl_ls": True, "syntax": True, "tests": False}, "commit_before": True}
+
+
+class ConfigError(Exception):
+    pass
+
+
+# ───────────────────────────── файли ─────────────────────────────
+
+def read_json(p: Path, default=None):
+    p = Path(p)
+    if not p.exists():
+        return default
+    text = p.read_text(encoding="utf-8-sig")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return json.loads(strip_jsonc(text))
+
+
+def strip_jsonc(text: str) -> str:
+    """Прибирає коментарі // і /* */ та коми перед } ] (формат .jsonc), не чіпаючи рядки."""
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1]); i += 2; continue
+            if c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True; out.append(c)
+        elif text.startswith("//", i):
+            j = text.find("\n", i); i = n if j < 0 else j; continue
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2); i = n if j < 0 else j + 2; continue
+        else:
+            out.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def write_json(p: Path, data, backup_dir: Path | None = None) -> None:
+    """Атомарний запис; попередня версія — у backups/ каталогу даних (або поруч як .bak)."""
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists():
+        if backup_dir:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, backup_dir / f"{p.name}.{dt.datetime.now():%Y%m%d-%H%M%S}.bak")
+            _trim_backups(backup_dir, p.name)
+        else:
+            shutil.copy2(p, p.with_name(p.name + ".bak"))
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _trim_backups(d: Path, name: str, keep: int = 30) -> None:
+    files = sorted(d.glob(f"{name}.*.bak"))
+    for f in files[:-keep]:
+        f.unlink(missing_ok=True)
+
+
+# ───────────────────────────── де лежить конфіг ─────────────────────────────
+
+def config_path() -> Path:
+    env = os.environ.get("BAS_ASSISTANT_CONFIG")
+    if env:
+        p = Path(env)
+    else:
+        loc = read_json(LOCATION_FILE, {}) or {}
+        p = Path(loc["config"]) if loc.get("config") else APP_DIR / "config.json"
+    return follow_moved(p)
+
+
+def follow_moved(p: Path) -> Path:
+    """Після перенесення каталогу даних на старому місці лишається {"moved_to": "<новий config.json>"}."""
+    for _ in range(5):
+        if not p.exists():
+            return p
+        try:
+            d = read_json(p, {}) or {}
+        except Exception:  # noqa: BLE001
+            return p
+        if not d.get("moved_to"):
+            return p
+        p = Path(d["moved_to"])
+    return p
+
+
+def new_config(data_dir: Path) -> dict:
+    return {"data_dir": str(data_dir), "registry": str(data_dir / "bases.json"), "bases": {}, "servers": [],
+            "limits": {"rows": 200, "cell_chars": 500}, "agents": {"projects": []}}
+
+
+def load(path: Path | None = None) -> tuple[dict, Path]:
+    path = follow_moved(Path(path)) if path else config_path()
+    cfg = read_json(path, None)
+    if cfg is None:
+        cfg = new_config(path.parent)
+    cfg.setdefault("bases", {})
+    cfg.setdefault("servers", [])
+    cfg.setdefault("limits", {}).setdefault("rows", 200)
+    cfg["limits"].setdefault("cell_chars", 500)
+    agents = cfg.setdefault("agents", {})
+    agents.setdefault("projects", [])
+    old = cfg.get("panel", {}).get("claude_code_projects")  # формат Пульта v0.2
+    if old:
+        for d in old:
+            if d not in agents["projects"]:
+                agents["projects"].append(d)
+        cfg["panel"].pop("claude_code_projects", None)
+        if not cfg["panel"]:
+            cfg.pop("panel")
+    return cfg, path
+
+
+def data_dir(cfg: dict, path: Path) -> Path:
+    """Каталог даних. Старі налаштування без data_dir (файл не config.json у довільній папці) — APP_DIR."""
+    if cfg.get("data_dir"):
+        return Path(cfg["data_dir"])
+    return path.parent if path.name == "config.json" else APP_DIR
+
+
+def save(cfg: dict, path: Path) -> None:
+    write_json(path, cfg, data_dir(cfg, path) / "backups")
+
+
+def registry_path(cfg: dict, path: Path) -> Path:
+    return Path(cfg.get("registry") or data_dir(cfg, path) / "bases.json")
+
+
+def load_registry(cfg: dict, path: Path) -> dict:
+    reg = read_json(registry_path(cfg, path), None) or {"databases": []}
+    reg.setdefault("databases", [])
+    return reg
+
+
+def save_registry(cfg: dict, path: Path, reg: dict) -> None:
+    write_json(registry_path(cfg, path), reg, data_dir(cfg, path) / "backups")
+
+
+def default_v8path(reg: dict) -> str:
+    if reg.get("v8path"):
+        return reg["v8path"]
+    for root in (r"C:\Program Files\BAF", r"C:\Program Files\1cv8", r"C:\Program Files (x86)\1cv8"):
+        if Path(root).exists():
+            vers = sorted(Path(root).glob("8.3.*/bin/1cv8.exe"), key=lambda p: [int(x) for x in re.findall(r"\d+", p.parent.parent.name)])
+            if vers:
+                return str(vers[-1].parent)
+    return ""
+
+
+# ───────────────────────────── журнал ─────────────────────────────
+
+def journal_file(cfg: dict | None, path: Path | None) -> Path:
+    if cfg is not None and cfg.get("data_dir"):
+        return Path(cfg["data_dir"]) / "journal" / f"{dt.date.today():%Y-%m}.jsonl"
+    return APP_DIR / "audit.jsonl"
+
+
+def journal_files(cfg: dict, path: Path) -> list[Path]:
+    """Усі файли журналу: поточний каталог даних + старі місця (у т.ч. пісочниця Claude з Microsoft Store)."""
+    cands = []
+    if cfg.get("data_dir"):
+        cands += sorted((Path(cfg["data_dir"]) / "journal").glob("*.jsonl"))
+    cands.append(APP_DIR / "audit.jsonl")
+    pk = Path(os.environ.get("LOCALAPPDATA", "")) / "Packages"
+    if pk.exists():
+        cands += [p / "LocalCache" / "Roaming" / "BAS-Assistant" / "audit.jsonl" for p in pk.glob("Claude_*")]
+    seen, out = set(), []
+    for c in cands:
+        if c.exists() and c.resolve() not in seen:
+            seen.add(c.resolve())
+            out.append(c)
+    return out
+
+
+def append_journal(event: dict) -> None:
+    try:
+        cfg, path = load()
+    except Exception:  # noqa: BLE001
+        cfg, path = None, None
+    f = journal_file(cfg, path)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    event = {"ts": dt.datetime.now().isoformat(timespec="seconds"), **event}
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def read_journal(cfg: dict, path: Path, limit: int = 2000) -> list[dict]:
+    out, seen = [], set()
+    for f in journal_files(cfg, path):
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line in seen:
+                    continue
+                seen.add(line)
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+    out.sort(key=lambda e: e.get("ts", ""), reverse=True)
+    return out[:limit]
+
+
+# ───────────────────────────── бази ─────────────────────────────
+
+def base_view(cfg: dict, reg: dict, bid: str, with_secrets: bool = False) -> dict:
+    """Плоский опис бази (реєстр + профіль). Пароль — лише ознака наявності."""
+    d = next((x for x in reg["databases"] if x["id"] == bid), {})
+    prof = {**DEFAULT_PROFILE, **cfg["bases"].get(bid, {})}
+    dev = {**DEFAULT_DEV, **(prof.get("dev") or {})}
+    v = {"id": bid, "in_registry": bool(d), "has_password": bool(d.get("password"))}
+    for k in REG_FIELDS:
+        if k != "password" or with_secrets:
+            v[k] = d.get(k, "" if k != "type" else "file")
+    v["name"] = v.get("name") or bid
+    for k in PROF_FIELDS:
+        v[k] = prof.get(k, DEFAULT_PROFILE.get(k))
+    for k in DEV_FIELDS:
+        v[k] = dev.get(k)
+    v["info"] = prof.get("info") or {}
+    v["server_allowed"] = v["type"] != "server" or str(v.get("server", "")).lower() in [s.lower() for s in cfg["servers"]]
+    return v
+
+
+def _rank(seq, v):
+    return seq.index(v) if v in seq else 0
+
+
+def classify(cfg: dict, reg: dict, bid: str, changes: dict) -> tuple[dict, dict, list[str]]:
+    """Ділить зміни на безпечні (застосовуються одразу) та ті, що розширюють права (лише через Пульт)."""
+    exists = bid in cfg["bases"] or any(x["id"] == bid for x in reg["databases"])
+    cur = base_view(cfg, reg, bid) if exists else {**{k: "" for k in REG_FIELDS}, **DEFAULT_PROFILE, **DEFAULT_DEV, "type": "file", "copy": False}
+    safe, risky, why = {}, {}, []
+    known = set(REG_FIELDS) | set(PROF_FIELDS) | set(DEV_FIELDS)
+    for k, v in changes.items():
+        if k not in known:
+            raise ConfigError(f"невідоме поле «{k}». Доступні: {', '.join(sorted(known))}")
+        if k == "password":
+            raise ConfigError("пароль не передається через чат — його вводить людина в Пульті")
+        old = cur.get(k)
+        if v == old:
+            continue
+        r = False
+        if k == "copy":
+            r = v is True
+            if r: why.append("позначити базу як копію")
+        elif k == "access":
+            r = _rank(ACCESS, v) > _rank(ACCESS, old)
+            if r: why.append("дозволити зміну даних")
+        elif k == "confirm":
+            r = v == "none"
+            if r: why.append("змінювати дані без підтвердження")
+        elif k == "config_access":
+            r = _rank(CONFIG_ACCESS, v) > _rank(CONFIG_ACCESS, old)
+            if r: why.append(f"рівень роботи з конфігурацією «{v}»")
+        elif k == "extensions":
+            r = v is True
+            if r: why.append("встановлювати розширення й обробки в базу")
+        elif k in CONN_FIELDS and exists and cur.get("copy"):
+            r = True
+            why.append(f"змінити {k} уже підтвердженої копії")
+        elif k == "server" and str(v).lower() not in [s.lower() for s in cfg["servers"]]:
+            r = True
+            why.append(f"дозволити сервер «{v}»")
+        (risky if r else safe)[k] = v
+    if "server" in safe and str(safe["server"]).lower() not in [s.lower() for s in cfg["servers"]]:
+        risky["server"] = safe.pop("server")
+    return safe, risky, why
+
+
+def validate(changes: dict, bid: str | None = None) -> None:
+    if bid is not None and not re.fullmatch(r"[a-z0-9_-]{2,40}", bid):
+        raise ConfigError("коротке імʼя бази: 2–40 символів, латиниця в нижньому регістрі, цифри, «-», «_»")
+    checks = {"access": ACCESS, "confirm": CONFIRM, "config_access": CONFIG_ACCESS, "approach": APPROACHES, "type": ("file", "server")}
+    for k, allowed in checks.items():
+        if k in changes and changes[k] not in allowed:
+            raise ConfigError(f"«{k}» має бути одним із: {', '.join(allowed)}")
+    for k in ("copy", "extensions", "commit_before"):
+        if k in changes and not isinstance(changes[k], bool):
+            raise ConfigError(f"«{k}» — true або false")
+    if "checks" in changes and not isinstance(changes["checks"], dict):
+        raise ConfigError("«checks» — обʼєкт {\"bsl_ls\": true, \"syntax\": true, \"tests\": false}")
+
+
+def apply(cfg: dict, reg: dict, bid: str, changes: dict) -> None:
+    """Застосовує зміни без перевірки прав (викликати лише для безпечних або підтверджених людиною)."""
+    entry = next((x for x in reg["databases"] if x["id"] == bid), None)
+    if entry is None:
+        entry = {"id": bid, "aliases": [bid], "type": "file", "v8path": default_v8path(reg)}
+        reg["databases"].append(entry)
+    prof = cfg["bases"].setdefault(bid, {k: v for k, v in DEFAULT_PROFILE.items() if k != "dev"})
+    dev = prof.setdefault("dev", {})
+    for k, v in changes.items():
+        if k in REG_FIELDS:
+            if v in ("", None) and k in ("path", "server", "ref", "password"):
+                if k != "password":
+                    entry.pop(k, None)
+            else:
+                entry[k] = v
+        elif k in DEV_FIELDS:
+            dev[k] = v
+        elif k in PROF_FIELDS:
+            prof[k] = v
+    if changes.get("server") and str(changes["server"]).lower() not in [s.lower() for s in cfg["servers"]]:
+        cfg["servers"].append(changes["server"])
+    if prof.get("access") != "data":
+        prof["confirm"] = "each"
+    if entry.get("type") == "server":
+        entry.pop("path", None)
+    else:
+        entry.pop("server", None), entry.pop("ref", None)
+
+
+def remove(cfg: dict, bid: str) -> bool:
+    """Прибирає базу з асистента (запис у реєстрі підключень лишається — він може бути спільним з іншими інструментами)."""
+    return cfg["bases"].pop(bid, None) is not None
+
+
+# ───────────────────────────── запити на дозвіл ─────────────────────────────
+
+def requests_path(cfg: dict, path: Path) -> Path:
+    return data_dir(cfg, path) / "requests.json"
+
+
+def load_requests(cfg: dict, path: Path) -> list[dict]:
+    return read_json(requests_path(cfg, path), []) or []
+
+
+def add_request(cfg: dict, path: Path, base: str, changes: dict, why: list[str], source: str = "chat") -> dict:
+    reqs = [r for r in load_requests(cfg, path) if not (r["base"] == base and r["status"] == "pending")]
+    req = {"id": uuid.uuid4().hex[:8], "ts": dt.datetime.now().isoformat(timespec="seconds"), "base": base,
+           "changes": changes, "why": why, "source": source, "status": "pending"}
+    reqs.append(req)
+    write_json(requests_path(cfg, path), reqs[-200:])
+    return req
+
+
+def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> dict:
+    """Викликає лише Пульт (дія людини). extra — те, що людина ввела сама (пароль, правки полів)."""
+    cfg, path = load()
+    reqs = load_requests(cfg, path)
+    req = next((r for r in reqs if r["id"] == req_id and r["status"] == "pending"), None)
+    if not req:
+        raise ConfigError("запит не знайдено або вже оброблено")
+    if approve:
+        reg = load_registry(cfg, path)
+        ch = {**req["changes"], **(extra or {})}
+        apply(cfg, reg, req["base"], ch)
+        save_registry(cfg, path, reg)
+        save(cfg, path)
+    req["status"] = "approved" if approve else "rejected"
+    req["resolved"] = dt.datetime.now().isoformat(timespec="seconds")
+    write_json(requests_path(cfg, path), reqs)
+    append_journal({"tool": "panel_request", "base": req["base"], "request": req_id, "approved": approve,
+                    "changes": {k: v for k, v in req["changes"].items() if k != "password"}})
+    return req
+
+
+# ───────────────────────────── агенти (куди прописати Міст) ─────────────────────────────
+
+SERVER_NAME = "bas-assistant"
+
+
+def home() -> Path:
+    return Path(os.environ.get("USERPROFILE") or Path.home())
+
+
+def claude_desktop_config() -> Path:
+    pk = Path(os.environ.get("LOCALAPPDATA", "")) / "Packages"
+    pkgs = sorted(pk.glob("Claude_*")) if pk.exists() else []
+    if pkgs:  # версія з Microsoft Store читає налаштування зі своєї пісочниці
+        return pkgs[0] / "LocalCache" / "Roaming" / "Claude" / "claude_desktop_config.json"
+    return Path(os.environ.get("APPDATA", "")) / "Claude" / "claude_desktop_config.json"
+
+
+def opencode_config() -> Path:
+    d = home() / ".config" / "opencode"
+    for n in ("opencode.jsonc", "opencode.json"):
+        if (d / n).exists():
+            return d / n
+    return d / "opencode.json"
+
+
+def agent_targets(cfg: dict) -> list[dict]:
+    """Відомі агенти: формат налаштувань і ознака, що програма встановлена."""
+    appdata, local = Path(os.environ.get("APPDATA", "")), Path(os.environ.get("LOCALAPPDATA", ""))
+    pk = local / "Packages"
+    t = [
+        {"id": "claude-desktop", "app": "Claude Desktop", "fmt": "mcpServers", "file": claude_desktop_config(),
+         "installed": bool(list(pk.glob("Claude_*"))) if pk.exists() else (appdata / "Claude").exists()},
+        {"id": "cursor", "app": "Cursor", "fmt": "mcpServers", "file": home() / ".cursor" / "mcp.json",
+         "installed": (home() / ".cursor").exists()},
+        {"id": "opencode", "app": "OpenCode", "fmt": "opencode", "file": opencode_config(),
+         "installed": (home() / ".config" / "opencode").exists() or (local / "Programs" / "ai.opencode.desktop").exists()},
+        {"id": "vscode", "app": "VS Code (Copilot)", "fmt": "servers", "file": appdata / "Code" / "User" / "mcp.json",
+         "installed": (appdata / "Code" / "User").exists()},
+        {"id": "windsurf", "app": "Windsurf", "fmt": "mcpServers", "file": home() / ".codeium" / "windsurf" / "mcp_config.json",
+         "installed": (home() / ".codeium" / "windsurf").exists()},
+        {"id": "gemini", "app": "Gemini CLI", "fmt": "mcpServers", "file": home() / ".gemini" / "settings.json",
+         "installed": (home() / ".gemini").exists()},
+        {"id": "codex", "app": "Codex", "fmt": "toml", "file": home() / ".codex" / "config.toml",
+         "installed": (home() / ".codex").exists()},
+    ]
+    for d in cfg.get("agents", {}).get("projects", []):
+        t.append({"id": "claude-code:" + d, "app": "Claude Code", "project": d, "fmt": "mcpServers",
+                  "file": Path(d) / ".mcp.json", "installed": True})
+    return t
+
+
+def server_spec(python: str, bridge: Path, config: Path) -> dict:
+    return {"command": python, "args": ["-E", str(bridge)],
+            "env": {"BAS_ASSISTANT_CONFIG": str(config), "PYTHONIOENCODING": "utf-8"}}
+
+
+def _toml_block(spec: dict) -> str:
+    q = lambda s: json.dumps(s, ensure_ascii=False)  # noqa: E731 — рядок TOML = рядок JSON (подвійні лапки)
+    env = ", ".join(f"{k} = {q(v)}" for k, v in spec["env"].items())
+    return (f"# >>> {SERVER_NAME} (керує Пульт BAS Асистента)\n[mcp_servers.{SERVER_NAME}]\n"
+            f"command = {q(spec['command'])}\nargs = [{', '.join(q(a) for a in spec['args'])}]\nenv = {{ {env} }}\n# <<< {SERVER_NAME}\n")
+
+
+_TOML_RE = re.compile(rf"# >>> {SERVER_NAME}.*?# <<< {SERVER_NAME}\n?", re.S)
+
+
+def agent_entry(t: dict) -> dict | None:
+    f = Path(t["file"])
+    if not f.exists():
+        return None
+    if t["fmt"] == "toml":
+        m = _TOML_RE.search(f.read_text(encoding="utf-8"))
+        if not m:
+            return None
+        cfgm = re.search(r'BAS_ASSISTANT_CONFIG = "((?:[^"\\]|\\.)*)"', m.group(0))
+        argm = re.search(r"args = \[(.*)\]", m.group(0))
+        return {"args": json.loads("[" + argm.group(1) + "]") if argm else [],
+                "env": {"BAS_ASSISTANT_CONFIG": json.loads('"' + cfgm.group(1) + '"')} if cfgm else {}}
+    data = read_json(f, {}) or {}
+    if t["fmt"] == "opencode":
+        e = (data.get("mcp") or {}).get(SERVER_NAME)
+        return {"args": (e.get("command") or [])[1:], "env": e.get("environment") or {}} if e else None
+    key = "servers" if t["fmt"] == "servers" else "mcpServers"
+    return (data.get(key) or {}).get(SERVER_NAME)
+
+
+def agent_connect(t: dict, spec: dict, backup_dir: Path) -> None:
+    f = Path(t["file"])
+    if t["fmt"] == "toml":
+        text = f.read_text(encoding="utf-8") if f.exists() else ""
+        if f.exists():
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, backup_dir / f"{f.name}.{dt.datetime.now():%Y%m%d-%H%M%S}.bak")
+        text = _TOML_RE.sub("", text).rstrip()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text((text + "\n\n" if text else "") + _toml_block(spec), encoding="utf-8")
+        return
+    data = read_json(f, {}) or {}
+    if t["fmt"] == "opencode":
+        data.setdefault("$schema", "https://opencode.ai/config.json")
+        data.setdefault("mcp", {})[SERVER_NAME] = {"type": "local", "command": [spec["command"], *spec["args"]],
+                                                   "environment": spec["env"], "enabled": True}
+    elif t["fmt"] == "servers":
+        data.setdefault("servers", {})[SERVER_NAME] = {"type": "stdio", **spec}
+    else:
+        data.setdefault("mcpServers", {})[SERVER_NAME] = {"type": "stdio", **spec} if t["id"].startswith("claude-code") else spec
+    write_json(f, data, backup_dir)
+
+
+def agent_disconnect(t: dict, backup_dir: Path) -> None:
+    f = Path(t["file"])
+    if not f.exists():
+        return
+    if t["fmt"] == "toml":
+        f.write_text(_TOML_RE.sub("", f.read_text(encoding="utf-8")), encoding="utf-8")
+        return
+    data = read_json(f, {}) or {}
+    key = {"opencode": "mcp", "servers": "servers"}.get(t["fmt"], "mcpServers")
+    if SERVER_NAME in (data.get(key) or {}):
+        del data[key][SERVER_NAME]
+        write_json(f, data, backup_dir)

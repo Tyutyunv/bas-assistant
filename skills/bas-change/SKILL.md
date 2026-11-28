@@ -25,15 +25,15 @@ description: Змінити дані, конфігурацію, розширен
 ## 2. Конфігурація (файли + скіли cc-1c-skills)
 
 1. Коміт у репозиторії проєкту перед правками.
-2. Актуальне XML-вивантаження: `/db-dump-xml` (або вже наявне `src\cf`).
+2. Актуальне XML-вивантаження: `designer_dump(base)` у «Мості» (або вже наявне `src\cf`). Пароль бази Міст підставляє сам — не просіть його в користувача.
 3. Правки у файлах:
    - метадані — `/meta-edit`, `/meta-compile`; керовані форми — `/form-edit`, `/form-compile`;
    - **звичайні форми** — `of_container.py unpack` → правка `Module.bsl` → `insert` доробки → `pack` (див. скіл `ordinary-forms`);
    - типові обʼєкти — програмна доробка й маркери проєкту (`rules/form-customization.md`).
 4. Перевірки: BSL LS по змінених модулях (нові зауваження), `/meta-validate`, `/form-validate`.
-5. `disconnect(base)` у «Мості» — звільнити COM-сеанс.
-6. Завантаження: `/db-load-xml` частково (`-listFile`, ~20 с на форму) → `/db-update`.
-7. Синтакс-контроль платформою: `/CheckModules` у потрібному режимі (`-ThickClientOrdinaryApplication` для звичайного застосунку, `-ThinClient` для керованого) + `-Server`.
+5. Завантаження: `designer_load(base, files=[...])` — частково, ~20 с на форму (COM-сеанс Міст закриває сам); `update_db=true` — одразу оновити БД. Потрібен `config_access = load`.
+6. Синтакс-контроль платформою: `designer_check(base, modes)` — `-ThickClientOrdinaryApplication` для звичайного застосунку, `-ThinClient` для керованого, + `-Server`.
+7. Тривалі операції: якщо відповідь `state: running` — `designer_status(job)`.
 8. Звичайні форми — обовʼязково відкрити в інтерфейсі (помилки часу виконання синтакс-контроль не бачить).
 
 ## 3. Розширення (BAS / 8.3, не для режиму 8.2)

@@ -31,7 +31,7 @@ CONFIG_ACCESS_TEXT = {
     "none": "конфігурацію **не чіпати** — лише дані",
     "read": "конфігурацію лише **вивантажувати й аналізувати**, файли не змінювати",
     "edit": "можна **змінювати XML-файли** в `src/cf`; у базу не завантажувати",
-    "load": "можна змінювати файли й **завантажувати в цю копію** (`LoadConfigFromFiles` + `UpdateDBCfg`) — лише після перевірок",
+    "load": "можна змінювати файли й **завантажувати в цю копію** (`designer_load`, з `update_db`) — лише після перевірок",
 }
 APPROACH_TEXT = {
     "config": "доробки безпосередньо в конфігурації",
@@ -60,7 +60,7 @@ def _write_block(p: Path, body: str) -> None:
 def agents_md(v: dict) -> str:
     chk = v.get("checks") or {}
     checks = [n for k, n in (("bsl_ls", "BSL Language Server — лише нові зауваження відносно стану до правки"),
-                             ("syntax", "синтакс-контроль платформою (`/CheckModules` або yaxunit-runner)"),
+                             ("syntax", "синтакс-контроль платформою: `designer_check` (після `designer_load` без оновлення БД)"),
                              ("tests", "тести YaXUnit")) if chk.get(k)]
     info = v.get("info") or {}
     conf = f"{info.get('synonym', '')} {info.get('version', '')}".strip() or "не перевірено"
@@ -75,7 +75,9 @@ def agents_md(v: dict) -> str:
         f"- Конфігурація: {conf}; форми: **{forms}**"
         + (f"; режим сумісності {info['compatibility']}" if info.get("compatibility") else ""),
         f"- Тип: {'клієнт-серверна' if v.get('type') == 'server' else 'файлова'}",
-        "- XML-вивантаження: `src/cf`" + (" — звичайні форми лежать як `Ext/Form.bin`, див. скіл `ordinary-forms`" if forms == "звичайні" else ""),
+        "- XML-вивантаження: `src/cf`. Вивантажувати, перевіряти й завантажувати — інструментами Мосту `designer_dump`, "
+        "`designer_check`, `designer_load` (пароль бази Міст підставляє сам; **не просіть пароль у користувача** "
+        "і не запускайте `1cv8` напряму)" + (" — звичайні форми лежать як `Ext/Form.bin`, див. скіл `ordinary-forms`" if forms == "звичайні" else ""),
         "",
         "## Що дозволено",
         f"- Дані: {'читання й зміна через `preview_code` → `apply_code`' if v.get('access') == 'data' else 'лише читання (`run_query`, `describe_object`)'}"

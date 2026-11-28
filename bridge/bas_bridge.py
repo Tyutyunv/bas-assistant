@@ -538,6 +538,8 @@ async def project_info(base: str) -> dict:
         res["approach_meaning"] = APPROACH_TEXT.get(v["approach"], "")
         res["platform_bin"] = db.get("v8path", "")
         res["xml_dump"] = str(Path(v["project_dir"]) / "src" / "cf") if v["project_dir"] else ""
+        res["designer_tools"] = ("Вивантаження / перевірка / завантаження конфігурації — designer_dump, designer_check, "
+                                 "designer_load (пароль бази Міст підставляє сам; не просіть його й не запускайте 1cv8 напряму).")
         if not v["project_dir"]:
             res["hint"] = "Робочу папку не задано: settings_update_base(base, {\"project_dir\": \"...\"})."
         audit({"tool": "project_info", "base": base})
@@ -694,6 +696,179 @@ async def disconnect(base: str) -> dict:
         return {"base": base, "disconnected": was}
     except Exception as e:  # noqa: BLE001
         return _err(e)
+
+
+# ───────────────────────────── Конфігуратор (пакетний режим) ─────────────────────────────
+# Пароль до бази лишається всередині Мосту: агент отримує лише результат і журнал платформи.
+
+_jobs: dict[str, dict] = {}
+CHECK_MODES = ("-ThinClient", "-WebClient", "-Server", "-ExternalConnection", "-ThickClientOrdinaryApplication",
+               "-ThickClientManagedApplication", "-ThickClientServerManagedApplication", "-ExtendedModulesCheck",
+               "-IncorrectReferences", "-UnreferenceProcedures", "-HandlersExistence", "-EmptyHandlers")
+
+
+def _designer_ctx(base: str, need: str) -> tuple[dict, dict, Path]:
+    """Перевіряє, що база — копія і що рівень «Конфігурація» дозволяє дію; повертає (опис, підключення, каталог логів)."""
+    _, db = allowed_base(base, "read")
+    cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+    reg = bc.load_registry(cfg, path)
+    v = bc.base_view(cfg, reg, base)
+    lvl = v["config_access"] if v["config_access"] in bc.CONFIG_ACCESS else "none"
+    if bc.CONFIG_ACCESS.index(lvl) < bc.CONFIG_ACCESS.index(need):
+        raise BridgeError(f"для бази '{base}' рівень роботи з конфігурацією — '{lvl}' ({CONFIG_ACCESS_TEXT.get(lvl, '')}); "
+                          f"потрібен '{need}'. Підвищити може людина: settings_update_base(base, "
+                          f"{{\"config_access\": \"{need}\"}}) створить запит на підтвердження в Пульті.")
+    v8 = Path(db.get("v8path") or bc.default_v8path(reg)) / "1cv8.exe"
+    if not v8.exists():
+        raise BridgeError(f"не знайдено платформу 1С: {v8}. Вкажіть каталог bin у Пульті (база → Підключення → Платформа).")
+    logs = bc.data_dir(cfg, path) / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    return v, {**db, "exe": str(v8)}, logs
+
+
+def _designer_cmd(db: dict, ops: list[str], log: Path) -> list[str]:
+    conn = ["/S", f'{db["server"]}\\{db["ref"]}'] if db.get("type") == "server" else ["/F", db["path"]]
+    auth = (["/N", db["user"]] if db.get("user") else []) + (["/P", db["password"]] if db.get("password") else [])
+    return [db["exe"], "DESIGNER", *conn, *auth, *ops, "/Out", str(log), "/DisableStartupDialogs", "/DisableStartupMessages"]
+
+
+def _read_log(log: Path) -> str:
+    if not log.exists():
+        return ""
+    raw = log.read_bytes()
+    for enc in ("utf-8-sig", "cp1251"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, extra: dict) -> dict:
+    import subprocess
+    import threading
+    jid = f"{kind}-{base}-{dt.datetime.now():%Y%m%d-%H%M%S}"
+    log = logs / f"{jid}.log"
+    job = {"job": jid, "base": base, "kind": kind, "state": "running",
+           "started": dt.datetime.now().isoformat(timespec="seconds"), "log_file": str(log), **extra}
+    _jobs[jid] = job
+    cmd = _designer_cmd(db, ops, log)
+    secret = db.get("password") or ""
+
+    def run():
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=4 * 3600, creationflags=0x08000000)  # CREATE_NO_WINDOW
+            text = _read_log(log)
+            job.update(state="done" if p.returncode == 0 else "error", exit_code=p.returncode)
+        except Exception as e:  # noqa: BLE001
+            text = str(e)
+            job.update(state="error")
+        if secret:
+            text = text.replace(secret, "***")
+        job.update(seconds=round(time.time() - t0), log=text[-4000:])
+        audit({"tool": f"designer_{kind}", "base": base, "result": job["state"], "seconds": job["seconds"]})
+
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+async def _designer_wait(job: dict, wait: int) -> dict:
+    end = time.time() + max(0, min(int(wait), 600))
+    while job["state"] == "running" and time.time() < end:
+        await asyncio.sleep(1)
+    res = dict(job)
+    if res["state"] == "running":
+        res["hint"] = f"Ще виконується. Перевіряйте designer_status(\"{job['job']}\") раз на хвилину."
+    return res
+
+
+@mcp.tool()
+async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", wait: int = 110) -> dict:
+    """Вивантажити конфігурацію бази в XML (Конфігуратор /DumpConfigToFiles). Пароль бази Міст підставляє сам —
+    НЕ просіть його в користувача. Потрібен рівень config_access ≥ read.
+    target_dir — за замовчуванням <project_dir>\\src\\cf. mode: auto (зміни, якщо вивантаження вже є; інакше повне) |
+    full | changes. wait — скільки секунд чекати результату (далі — designer_status)."""
+    try:
+        v, db, logs = _designer_ctx(base, "read")
+        out = Path(target_dir) if target_dir else (Path(v["project_dir"]) / "src" / "cf" if v["project_dir"] else None)
+        if not out:
+            raise BridgeError("не задано робочу папку проєкту: settings_update_base(base, {\"project_dir\": \"...\"}) "
+                              "або передайте target_dir")
+        out.mkdir(parents=True, exist_ok=True)
+        if mode not in ("auto", "full", "changes"):
+            raise BridgeError("mode: auto | full | changes")
+        incremental = mode == "changes" or (mode == "auto" and (out / "ConfigDumpInfo.xml").exists())
+        ops = ["/DumpConfigToFiles", str(out), "-Format", "Hierarchical"] + (["-update"] if incremental else [])
+        job = _designer_start(base, "dump", db, ops, logs, {"dir": str(out), "mode": "changes" if incremental else "full"})
+        return await _designer_wait(job, wait)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+async def designer_check(base: str, modes: list[str] | None = None, wait: int = 110) -> dict:
+    """Синтакс-контроль модулів конфігурації платформою (/CheckModules) у базі. Пароль Міст підставляє сам.
+    modes — прапорці з переліку: -ThinClient -WebClient -Server -ExternalConnection -ThickClientOrdinaryApplication
+    -ThickClientManagedApplication -ThickClientServerManagedApplication -ExtendedModulesCheck та ін.
+    За замовчуванням: -Server -ThinClient -ExternalConnection (для звичайних форм додайте -ThickClientOrdinaryApplication).
+    Перевіряється конфігурація В БАЗІ: після правок у файлах спершу designer_load (без update_db)."""
+    try:
+        _, db, logs = _designer_ctx(base, "read")
+        modes = modes or ["-Server", "-ThinClient", "-ExternalConnection"]
+        bad = [m for m in modes if m not in CHECK_MODES]
+        if bad:
+            raise BridgeError(f"невідомі прапорці {bad}; дозволено: {' '.join(CHECK_MODES)}")
+        job = _designer_start(base, "check", db, ["/CheckModules", *modes], logs, {"modes": modes})
+        return await _designer_wait(job, wait)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+async def designer_load(base: str, files: list[str] | None = None, source_dir: str = "", update_db: bool = False,
+                        wait: int = 110) -> dict:
+    """Завантажити XML-файли в конфігурацію копії (/LoadConfigFromFiles), за потреби одразу оновити БД (/UpdateDBCfg).
+    Потрібен config_access = load. Перед цим зробіть обовʼязкові перевірки з project_info (BSL LS тощо) і коміт.
+    files — відносні шляхи для часткового завантаження (напр. "CommonModules/Х/Ext/Module.bsl", "Catalogs/Y.xml");
+    без files — повне завантаження каталогу. source_dir — за замовчуванням <project_dir>\\src\\cf.
+    COM-зʼєднання з базою Міст закриває сам."""
+    try:
+        v, db, logs = _designer_ctx(base, "load")
+        src = Path(source_dir) if source_dir else (Path(v["project_dir"]) / "src" / "cf" if v["project_dir"] else None)
+        if not src or not (src / "Configuration.xml").exists():
+            raise BridgeError(f"у каталозі {src} немає Configuration.xml — це не XML-вивантаження конфігурації")
+        ops = ["/LoadConfigFromFiles", str(src)]
+        extra: dict = {"dir": str(src), "update_db": update_db}
+        if files:
+            skip = re.compile(r"(ParentConfigurations\.bin|ConfigDumpInfo\.xml)$", re.I)
+            lst = [f.strip().replace("\\", "/") for f in files if f.strip() and not skip.search(f.strip())]
+            missing = [f for f in lst if not (src / f).exists()]
+            if missing:
+                raise BridgeError(f"файлів немає у {src}: {missing[:10]}")
+            if not lst:
+                raise BridgeError("нічого завантажувати (службові файли підтримки частково не завантажуються)")
+            listfile = logs / f"load-list-{base}-{dt.datetime.now():%Y%m%d-%H%M%S}.txt"
+            listfile.write_text("\n".join(str(src / f) for f in lst), encoding="utf-8-sig")
+            ops += ["-listFile", str(listfile), "-partial", "-updateConfigDumpInfo"]
+            extra["files"] = lst
+        ops += ["-Format", "Hierarchical"] + (["/UpdateDBCfg"] if update_db else [])
+        await _run(_disconnect, base)
+        job = _designer_start(base, "load", db, ops, logs, extra)
+        return await _designer_wait(job, wait)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+async def designer_status(job: str = "", wait: int = 60) -> dict:
+    """Стан операції Конфігуратора (designer_dump / designer_check / designer_load). Без job — список операцій."""
+    if not job:
+        return {"jobs": [{k: j[k] for k in ("job", "base", "kind", "state", "started")} for j in _jobs.values()]}
+    j = _jobs.get(job)
+    if not j:
+        return {"error": f"операції '{job}' немає (Міст міг перезапуститися — запустіть знову)"}
+    return await _designer_wait(j, wait)
 
 
 if __name__ == "__main__":

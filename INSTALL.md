@@ -38,6 +38,8 @@
 - `settings_get` — що налаштовано;
 - `settings_add_base(base, fields)` — додати копію бази: `{"name", "type": "file", "path"}` або `{"type": "server", "server", "ref"}`, `user`, `access`, `project_dir`…;
 - `settings_update_base`, `settings_remove_base`, `settings_project_files`, `project_info`, `open_panel`.
+- `designer_dump`, `designer_check`, `designer_load`, `designer_status` — вивантаження конфігурації в XML, синтакс-контроль,
+  завантаження в копію. Пароль бази Міст підставляє сам: **не проси його в користувача й не запускай `1cv8` напряму**.
 
 Правила:
 - **Пароль до бази не питай і не передавай** — користувач вводить його в Пульті.

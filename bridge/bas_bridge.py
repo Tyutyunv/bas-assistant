@@ -547,8 +547,21 @@ async def project_info(base: str) -> dict:
         res["testrunner"] = {"active_base": trs.get("active", ""), "this_base_active": trs.get("active") == base,
                              "config": trs.get("configs", {}).get(base, ""),
                              "hint": "Тести YaXUnit (yaxunit-runner) — під активну базу; перемкнути: testrunner_setup(base)."}
-        if not v["project_dir"]:
-            res["hint"] = "Робочу папку не задано: settings_update_base(base, {\"project_dir\": \"...\"})."
+        res["designer_tools"] += (" Розширення: designer_extensions, designer_dump/load/check з extension. "
+                                  "Окремі обʼєкти: designer_dump(objects=[...]).")
+        compat = str((v.get("info") or {}).get("compatibility") or "")
+        if "8_2" in compat or "8.2" in compat or "8_1" in compat:
+            res["testrunner"]["hint"] = ("Режим сумісності 8.2: розширень і YaXUnit тут немає — тести недоступні; "
+                                         "перевірка — designer_check і відкриття форми в 1С.")
+        tools = bc.dev_tools(cfg)
+        res["dev_tools"] = {**tools, "hint": (
+            "Перевірка коду BSL LS: bsl_ls_cmd (або MCP bsl-language-server, якщо підключено). "
+            "Скіли 1С (meta-*, form-*, cfe-*, epf-*, skd-*) — у робочій папці після settings_project_files."
+            + (f" Бракує: {', '.join(tools['missing'])} — попросіть користувача відкрити Пульт → «Стан системи» → «Встановити»."
+               if tools["missing"] else ""))}
+        if v.get("project_dir_auto"):
+            res["hint"] = ("Робоча папка — за замовчуванням у каталозі даних асистента. Інше місце: "
+                           "settings_update_base(base, {\"project_dir\": \"...\"}).")
         audit({"tool": "project_info", "base": base})
         return res
     except Exception as e:  # noqa: BLE001
@@ -719,7 +732,40 @@ async def disconnect(base: str) -> dict:
 _jobs: dict[str, dict] = {}
 CHECK_MODES = ("-ThinClient", "-WebClient", "-Server", "-ExternalConnection", "-ThickClientOrdinaryApplication",
                "-ThickClientManagedApplication", "-ThickClientServerManagedApplication", "-ExtendedModulesCheck",
-               "-IncorrectReferences", "-UnreferenceProcedures", "-HandlersExistence", "-EmptyHandlers")
+               "-IncorrectReferences", "-UnreferenceProcedures", "-HandlersExistence", "-EmptyHandlers",
+               "-ConfigLogIntegrity", "-CheckUseModality", "-UnsupportedFunctional", "-DistributiveModules")
+EXT_RE = re.compile(r"^[\w.-]{1,80}$")
+
+
+def _ext_name(extension: str) -> str:
+    if extension and not EXT_RE.match(extension):
+        raise BridgeError("імʼя розширення — літери, цифри, «_», «.», «-»")
+    return extension
+
+
+def _forms_kind(base: str, db: dict, v: dict) -> str:
+    """«звичайні» | «керовані» — з налаштувань бази, а якщо невідомо — з самої бази (і запамʼятовуємо)."""
+    kind = (v.get("info") or {}).get("forms") or ""
+    if kind:
+        return kind
+    try:
+        c = _ctx(base, db)
+        mode = c.String(c.Метаданные.ОсновнойРежимЗапуска).lower()
+        kind = "звичайні" if ("обычн" in mode or "ordinary" in mode or "звичайн" in mode) else "керовані"
+        cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+        cfg["bases"][base].setdefault("info", {})["forms"] = kind
+        bc.save(cfg, path)
+    except Exception:  # noqa: BLE001
+        kind = ""
+    return kind
+
+
+def _default_modes(kind: str) -> list[str]:
+    if kind == "звичайні":
+        return ["-ThickClientOrdinaryApplication", "-Server", "-ExternalConnection"]
+    if kind == "керовані":
+        return ["-ThinClient", "-Server", "-ExternalConnection"]
+    return ["-Server", "-ExternalConnection"]
 
 
 def _designer_ctx(base: str, need: str) -> tuple[dict, dict, Path]:
@@ -799,42 +845,65 @@ async def _designer_wait(job: dict, wait: int) -> dict:
 
 
 @mcp.tool()
-async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", wait: int = 110) -> dict:
+async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", extension: str = "",
+                        objects: list[str] | None = None, wait: int = 110) -> dict:
     """Вивантажити конфігурацію бази в XML (Конфігуратор /DumpConfigToFiles). Пароль бази Міст підставляє сам —
     НЕ просіть його в користувача. Потрібен рівень config_access ≥ read.
-    target_dir — за замовчуванням <project_dir>\\src\\cf. mode: auto (зміни, якщо вивантаження вже є; інакше повне) |
-    full | changes. wait — скільки секунд чекати результату (далі — designer_status)."""
+    target_dir — за замовчуванням <project_dir>\\src\\cf (для розширення — <project_dir>\\src\\cfe\\<імʼя>).
+    mode: auto (лише зміни, якщо вивантаження вже є; інакше повне) | full | changes.
+    extension — імʼя розширення (список — designer_extensions). objects — вивантажити лише ці обʼєкти
+    (напр. ["Документ.РеализацияТоваровУслуг", "ОбщийМодуль.ОбщегоНазначения"]) — швидко для великих конфігурацій.
+    wait — скільки секунд чекати результату (далі — designer_status)."""
     try:
         v, db, logs = _designer_ctx(base, "read")
-        out = Path(target_dir) if target_dir else (Path(v["project_dir"]) / "src" / "cf" if v["project_dir"] else None)
-        if not out:
-            raise BridgeError("не задано робочу папку проєкту: settings_update_base(base, {\"project_dir\": \"...\"}) "
-                              "або передайте target_dir")
+        ext = _ext_name(extension)
+        out = Path(target_dir) if target_dir else Path(v["project_dir"]) / "src" / ("cfe" if ext else "cf") / ext
         out.mkdir(parents=True, exist_ok=True)
         if mode not in ("auto", "full", "changes"):
             raise BridgeError("mode: auto | full | changes")
-        incremental = mode == "changes" or (mode == "auto" and (out / "ConfigDumpInfo.xml").exists())
-        ops = ["/DumpConfigToFiles", str(out), "-Format", "Hierarchical"] + (["-update"] if incremental else [])
-        job = _designer_start(base, "dump", db, ops, logs, {"dir": str(out), "mode": "changes" if incremental else "full"})
+        ops = ["/DumpConfigToFiles", str(out), "-Format", "Hierarchical"]
+        if objects:
+            listfile = logs / f"dump-list-{base}-{dt.datetime.now():%Y%m%d-%H%M%S}.txt"
+            listfile.write_text("\n".join(o.strip() for o in objects if o.strip()), encoding="utf-8-sig")
+            ops += ["-listFile", str(listfile)]
+            kind = "partial"
+        else:
+            incremental = mode == "changes" or (mode == "auto" and (out / "ConfigDumpInfo.xml").exists())
+            ops += ["-update"] if incremental else []
+            kind = "changes" if incremental else "full"
+        if ext:
+            ops += ["-Extension", ext]
+        job = _designer_start(base, "dump", db, ops, logs, {"dir": str(out), "mode": kind, "extension": ext})
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
 
 @mcp.tool()
-async def designer_check(base: str, modes: list[str] | None = None, wait: int = 110) -> dict:
-    """Синтакс-контроль модулів конфігурації платформою (/CheckModules) у базі. Пароль Міст підставляє сам.
-    modes — прапорці з переліку: -ThinClient -WebClient -Server -ExternalConnection -ThickClientOrdinaryApplication
-    -ThickClientManagedApplication -ThickClientServerManagedApplication -ExtendedModulesCheck та ін.
-    За замовчуванням: -Server -ThinClient -ExternalConnection (для звичайних форм додайте -ThickClientOrdinaryApplication).
+async def designer_check(base: str, modes: list[str] | None = None, full: bool = False, extension: str = "",
+                         wait: int = 110) -> dict:
+    """Синтакс-контроль модулів платформою (/CheckModules) у базі. Пароль Міст підставляє сам.
+    modes — за замовчуванням за типом форм бази: звичайні → -ThickClientOrdinaryApplication -Server -ExternalConnection,
+    керовані → -ThinClient -Server -ExternalConnection. Свої — з переліку: -ThinClient -WebClient -Server
+    -ExternalConnection -ThickClientOrdinaryApplication -ThickClientManagedApplication -ExtendedModulesCheck та ін.
+    full=true — повна перевірка конфігурації (/CheckConfig з -ConfigLogIntegrity -IncorrectReferences): довше,
+    але знаходить биті посилання й помилки метаданих. extension — перевірити розширення.
     Перевіряється конфігурація В БАЗІ: після правок у файлах спершу designer_load (без update_db)."""
     try:
-        _, db, logs = _designer_ctx(base, "read")
-        modes = modes or ["-Server", "-ThinClient", "-ExternalConnection"]
+        v, db, logs = _designer_ctx(base, "read")
+        ext = _ext_name(extension)
+        kind = ""
+        if not modes:
+            kind = await _run(_forms_kind, base, db, v)
+            modes = _default_modes(kind)
         bad = [m for m in modes if m not in CHECK_MODES]
         if bad:
             raise BridgeError(f"невідомі прапорці {bad}; дозволено: {' '.join(CHECK_MODES)}")
-        job = _designer_start(base, "check", db, ["/CheckModules", *modes], logs, {"modes": modes})
+        if full:
+            modes = list(dict.fromkeys([*modes, "-ConfigLogIntegrity", "-IncorrectReferences"]))
+        ops = ["/CheckConfig" if full else "/CheckModules", *modes] + (["-Extension", ext] if ext else [])
+        job = _designer_start(base, "check", db, ops, logs,
+                              {"modes": modes, "forms": kind or "задано вручну", "full": full, "extension": ext})
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -842,16 +911,22 @@ async def designer_check(base: str, modes: list[str] | None = None, wait: int = 
 
 @mcp.tool()
 async def designer_load(base: str, files: list[str] | None = None, source_dir: str = "", update_db: bool = False,
-                        wait: int = 110) -> dict:
+                        extension: str = "", wait: int = 110) -> dict:
     """Завантажити XML-файли в конфігурацію копії (/LoadConfigFromFiles), за потреби одразу оновити БД (/UpdateDBCfg).
     Потрібен config_access = load. Перед цим зробіть обовʼязкові перевірки з project_info (BSL LS тощо) і коміт.
     files — відносні шляхи для часткового завантаження (напр. "CommonModules/Х/Ext/Module.bsl", "Catalogs/Y.xml");
     без files — повне завантаження каталогу. source_dir — за замовчуванням <project_dir>\\src\\cf.
+    extension — завантажити розширення (з <project_dir>\\src\\cfe\\<імʼя>); якщо його ще немає в базі — буде створено.
+    Для розширень потрібен ще дозвіл «встановлювати розширення» (extensions = true).
     COM-зʼєднання з базою Міст закриває сам."""
     try:
         v, db, logs = _designer_ctx(base, "load")
-        src = Path(source_dir) if source_dir else (Path(v["project_dir"]) / "src" / "cf" if v["project_dir"] else None)
-        if not src or not (src / "Configuration.xml").exists():
+        ext = _ext_name(extension)
+        if ext and not v.get("extensions"):
+            raise BridgeError(f"для бази '{base}' не дозволено встановлювати розширення. Дозволити може людина: "
+                              f"settings_update_base(base, {{\"extensions\": true}}) → підтвердження в Пульті.")
+        src = Path(source_dir) if source_dir else Path(v["project_dir"]) / "src" / ("cfe" if ext else "cf") / ext
+        if not (src / "Configuration.xml").exists():
             raise BridgeError(f"у каталозі {src} немає Configuration.xml — це не XML-вивантаження конфігурації")
         ops = ["/LoadConfigFromFiles", str(src)]
         extra: dict = {"dir": str(src), "update_db": update_db}
@@ -867,10 +942,26 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
             listfile.write_text("\n".join(str(src / f) for f in lst), encoding="utf-8-sig")
             ops += ["-listFile", str(listfile), "-partial", "-updateConfigDumpInfo"]
             extra["files"] = lst
-        ops += ["-Format", "Hierarchical"] + (["/UpdateDBCfg"] if update_db else [])
+        ops += ["-Format", "Hierarchical"] + (["-Extension", ext] if ext else [])
+        ops += ["/UpdateDBCfg"] if update_db else []  # для розширення теж без -Extension: двічі в рядку платформа не приймає
+        extra["extension"] = ext
         await _run(_disconnect, base)
         job = _designer_start(base, "load", db, ops, logs, extra)
         return await _designer_wait(job, wait)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+async def designer_extensions(base: str, wait: int = 60) -> dict:
+    """Розширення, встановлені в базі (/DumpDBCfgList -AllExtensions). Потрібен config_access ≥ read."""
+    try:
+        _, db, logs = _designer_ctx(base, "read")
+        job = _designer_start(base, "extensions", db, ["/DumpDBCfgList", "-AllExtensions"], logs, {})
+        res = await _designer_wait(job, wait)
+        if res["state"] == "done":
+            res["extensions"] = [ln.strip() for ln in (res.get("log") or "").splitlines() if ln.strip()]
+        return res
     except Exception as e:  # noqa: BLE001
         return _err(e)
 

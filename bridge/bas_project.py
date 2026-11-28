@@ -59,7 +59,9 @@ def _write_block(p: Path, body: str) -> None:
 
 def agents_md(v: dict) -> str:
     chk = v.get("checks") or {}
-    checks = [n for k, n in (("bsl_ls", "BSL Language Server — лише нові зауваження відносно стану до правки"),
+    bsl_cmd = bc.dev_tools(None).get("bsl_ls_cmd")
+    checks = [n for k, n in (("bsl_ls", "BSL Language Server — лише нові зауваження відносно стану до правки"
+                              + (f": `{bsl_cmd}`" if bsl_cmd else " (не встановлено: Пульт → «Стан системи»)")),
                              ("syntax", "синтакс-контроль платформою: `designer_check` (після `designer_load` без оновлення БД)"),
                              ("tests", "тести YaXUnit")) if chk.get(k)]
     info = v.get("info") or {}
@@ -152,6 +154,95 @@ def _copy_skills(project: Path, rel: str) -> tuple[list[str], list[str]]:
     return written, skipped
 
 
+_CLOSE_ANY = re.compile(r"(?mi)^[ \t]*//[ \t]*((?:Конец|Кінець|End)\w*)[ \t]*$")
+_CLOSE = re.compile(r"^\s*//\s*((?:Конец|Кінець|End)\w*)\s*$", re.I)
+_COMMENT = re.compile(r"^\s*//\s*([A-Za-zА-Яа-яЁёІіЇїЄєҐґ_][\w]*)")
+_PROC = re.compile(r"^\s*(?:Процедура|Функция|Procedure|Function)\s+([A-Za-zА-Яа-яЁёІіЇїЄєҐґ]+_)\w*\s*\(", re.I)
+# Слова мови 1С: закоментований код, а не маркери доробок
+_KEYWORDS = {w.lower() for w in (
+    "Процедура Функция КонецПроцедуры КонецФункции Если Тогда Иначе ИначеЕсли КонецЕсли Для Каждого Из По Цикл "
+    "КонецЦикла Пока Попытка Исключение КонецПопытки Возврат Перем Новый И Или Не Продолжить Прервать "
+    "ВызватьИсключение Выполнить Экспорт Знач Истина Ложь Неопределено Сообщить Запрос Результат Выборка "
+    "Procedure Function EndProcedure EndFunction If Then Else ElsIf EndIf For Each In To Do EndDo While Try "
+    "Except EndTry Return Var New And Or Not Continue Break Raise Execute Export Val True False Undefined").split()}
+
+
+def detect_markers(src: Path, limit_files: int = 60000) -> dict:
+    """Знайти в модулях маркери доробок (//Маркер … //КонецИзменений) і префікс процедур усередині них."""
+    from collections import Counter
+    pairs, prefixes = Counter(), Counter()
+    n = 0
+    for f in src.rglob("*.bsl"):
+        n += 1
+        if n > limit_files:
+            break
+        try:
+            text = f.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        hits = [m for m in _CLOSE_ANY.finditer(text) if m.group(1).lower() not in _KEYWORDS]
+        if not hits:
+            continue
+        lines = text.splitlines()
+        for i, ln in enumerate(lines):
+            m = _CLOSE.match(ln)
+            if not m or m.group(1).lower() in _KEYWORDS:
+                continue
+            for k in range(i - 1, max(-1, i - 400), -1):  # найближчий вище коментар-відкриття
+                if _CLOSE.match(lines[k]):
+                    break  # дійшли до попереднього блоку
+                mo = _COMMENT.match(lines[k])
+                if mo and mo.group(1).lower() not in _KEYWORDS and len(mo.group(1)) >= 3:
+                    pairs[(mo.group(1), m.group(1))] += 1
+                    for j in range(k, i):
+                        mp = _PROC.match(lines[j])
+                        if mp:
+                            prefixes[mp.group(1)] += 1
+                    break
+    res = {"files": n, "marker_begin": "", "marker_end": "", "prefix": "", "found": 0}
+    if pairs:
+        (beg, end), cnt = pairs.most_common(1)[0]
+        if cnt >= 2:
+            res.update(marker_begin=f"//{beg}", marker_end=f"//{end}", found=cnt)
+    if prefixes and prefixes.most_common(1)[0][1] >= 2:
+        res["prefix"] = prefixes.most_common(1)[0][0]
+    res["candidates"] = [{"begin": f"//{b}", "end": f"//{e}", "count": c} for (b, e), c in pairs.most_common(5)]
+    return res
+
+
+CC_PLATFORM = {"claude": "claude-code", "cursor": "cursor", "opencode": "opencode", "codex": "codex",
+               "windsurf": "windsurf", "gemini": "gemini", "vscode": "copilot"}
+
+
+def _install_cc_skills(project: Path, cc: Path, agent: str, python: str) -> tuple[list[str], list[str]]:
+    """Скіли cc-1c-skills (метадані, форми, розширення, EPF, СКД…) у проєкт — Python-варіант, щоб не залежати
+    від політики виконання PowerShell; команди скілів запускають Python середовища асистента (там є lxml)."""
+    import subprocess
+    rel = SKILL_DIRS[agent]
+    p = project / rel
+    while p != project and project in p.parents:
+        if p.exists() and _is_link(p):
+            return [], [f"{rel}: це посилання на іншу папку — скіли 1С не встановлюю"]
+        p = p.parent
+    r = subprocess.run([python, "-X", "utf8", str(cc / "scripts" / "switch.py"), CC_PLATFORM[agent],
+                        "--project-dir", str(project), "--runtime", "python"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+                       creationflags=0x08000000)
+    if r.returncode:
+        return [], [f"{rel}: скіли 1С не встановлено ({(r.stderr or r.stdout).strip()[-200:]})"]
+    n = 0
+    q = python
+    for md in (project / rel).glob("*/SKILL.md"):
+        if (md.parent / MARKER).exists():
+            continue  # наш скіл
+        t = md.read_text(encoding="utf-8")
+        t2 = re.sub(r'(?m)(^|[\s`(])python3? (?=")', lambda m: f'{m.group(1)}"{q}" ', t)
+        if t2 != t:
+            md.write_text(t2, encoding="utf-8")
+        n += 1
+    return [f"{rel}: скіли 1С (cc-1c-skills) — {n}"], []
+
+
 def _merge_mcp(p: Path, spec: dict, claude_code: bool) -> None:
     data = bc.read_json(p, {}) or {}
     data.setdefault("mcpServers", {})[bc.SERVER_NAME] = {"type": "stdio", **spec} if claude_code else spec
@@ -182,10 +273,17 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
 
     installed = {t["id"].split(":")[0] for t in bc.agent_targets(cfg) if t["installed"]}
     want = {"claude"} | {k for k in SKILL_DIRS if k in installed}
+    tools = bc.dev_tools(cfg)
     for k in sorted(want):
         w, s = _copy_skills(project, SKILL_DIRS[k])
         written += w
         skipped += s
+        if tools["cc_skills"]:
+            w, s = _install_cc_skills(project, Path(tools["cc_skills"]), k, python)
+            written += w
+            skipped += s
+    if not tools["cc_skills"]:
+        skipped.append("скіли 1С (cc-1c-skills) не встановлено на компʼютері — Пульт → Стан системи → «Встановити»")
 
     spec = bc.server_spec(python, bridge, path)
     _merge_mcp(project / ".mcp.json", spec, True)

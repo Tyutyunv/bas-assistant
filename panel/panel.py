@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -224,6 +225,14 @@ class Api:
         threading.Thread(target=run, daemon=True).start()
         return ok(job=job["id"])
 
+    def detect_markers(self, bid: str) -> dict:
+        """Маркери й префікс доробок — з коду XML-вивантаження бази."""
+        cfg, path, reg = self._ctx()
+        src = Path(bc.base_view(cfg, reg, bid)["project_dir"]) / "src" / "cf"
+        if not src.exists():
+            return fail("спершу вивантажте конфігурацію (меню бази → «Вивантажити XML»)")
+        return ok(**bas_project.detect_markers(src))
+
     def job_status(self, jid: str) -> dict:
         return self._jobs.get(jid) or {"state": "unknown"}
 
@@ -303,6 +312,7 @@ class Api:
             if cfg.get("data_dir") and new.resolve() == old_data.resolve():
                 return fail("це вже поточний каталог даних")
             new.mkdir(parents=True, exist_ok=True)
+            bc.freeze_project_dirs(cfg)  # проєкти лишаються, де були
             new_cfg = json.loads(json.dumps(cfg))
             new_cfg["data_dir"] = str(new)
             reg_old = bc.registry_path(cfg, path)
@@ -455,6 +465,17 @@ class Api:
                 add("ok" if svc["running"] else "warn", f"Служба «{svc['display']}»", "Працює" if svc["running"] else "Зупинена — серверні бази зараз недоступні.",
                     None if svc["running"] else {"action": "start_service", "arg": svc["name"], "label": "Запустити службу"})
 
+        tools = bc.dev_tools(cfg)
+        add("ok" if tools["cc_skills"] else "warn", "Скіли 1С (cc-1c-skills)",
+            tools["cc_skills"] or "Не встановлено. Без них агент не має інструментів для метаданих, форм, розширень, EPF і СКД.",
+            None if tools["cc_skills"] else {"action": "install_cc_skills", "label": "Встановити"})
+        add("ok" if tools["java"] else "warn", "Java (для BSL Language Server)",
+            tools["java"] or "Не знайдено. Потрібна для перевірки коду BSL Language Server.",
+            None if tools["java"] else {"action": "install_java", "label": "Встановити (winget)"})
+        add("ok" if tools["bsl_ls"] else "warn", "BSL Language Server",
+            tools["bsl_ls"] or "Не знайдено. Це обовʼязкова перевірка коду після правок.",
+            None if tools["bsl_ls"] else {"action": "install_bsl_ls", "label": "Завантажити"})
+
         ag = [t for t in self.agents()["targets"] if t["connected"]]
         if not ag:
             add("warn", "Агенти", "Асистент не підключений до жодного агента (Claude, Cursor, OpenCode…).", {"action": "goto", "arg": "agents", "label": "Підключити"})
@@ -479,8 +500,65 @@ class Api:
             win32service.CloseServiceHandle(scm)
         return out
 
+    def _install_tool(self, action: str) -> dict:
+        """Встановлення інструментів розробника (без прав адміністратора), у фоні; стан — job_status."""
+        job = {"id": action, "state": "running"}
+        self._jobs[action] = job
+
+        def run():
+            try:
+                bc.VENDOR_DIR.mkdir(parents=True, exist_ok=True)
+                if action == "install_cc_skills":
+                    dst = bc.VENDOR_DIR / "cc-1c-skills"
+                    if shutil.which("git"):
+                        if (dst / ".git").exists():
+                            subprocess.run(["git", "-C", str(dst), "pull", "--ff-only"], check=True, capture_output=True,
+                                           timeout=600, creationflags=NO_WINDOW)
+                        else:
+                            subprocess.run(["git", "clone", "-q", "--depth", "1", bc.CC_SKILLS_REPO, str(dst)],
+                                           check=True, capture_output=True, timeout=600, creationflags=NO_WINDOW)
+                    else:
+                        import io
+                        import urllib.request
+                        import zipfile
+                        data = urllib.request.urlopen(f"{bc.CC_SKILLS_REPO}/archive/HEAD.zip", timeout=300).read()
+                        tmp = bc.VENDOR_DIR / "cc-1c-skills.tmp"
+                        shutil.rmtree(tmp, ignore_errors=True)
+                        zipfile.ZipFile(io.BytesIO(data)).extractall(tmp)
+                        shutil.rmtree(dst, ignore_errors=True)
+                        next(tmp.iterdir()).rename(dst)
+                        shutil.rmtree(tmp, ignore_errors=True)
+                    req = dst / "requirements.txt"
+                    if req.exists():
+                        subprocess.run([python_exe(), "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", str(req)],
+                                       check=True, capture_output=True, timeout=900, creationflags=NO_WINDOW)
+                    job["result"] = str(dst)
+                elif action == "install_bsl_ls":
+                    import urllib.request
+                    rel = json.loads(urllib.request.urlopen(bc.BSL_LS_RELEASES, timeout=60).read())
+                    asset = next(a for a in rel["assets"] if a["name"].endswith("-exec.jar"))
+                    out = bc.VENDOR_DIR / "bsl-ls" / asset["name"]
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    urllib.request.urlretrieve(asset["browser_download_url"], out)
+                    job["result"] = str(out)
+                elif action == "install_java":
+                    subprocess.run(["winget", "install", "--id", "EclipseAdoptium.Temurin.21.JDK", "-e", "--scope", "user",
+                                    "--accept-package-agreements", "--accept-source-agreements"],
+                                   check=True, capture_output=True, timeout=1800, creationflags=NO_WINDOW)
+                    job["result"] = "Java 21"
+                job["state"] = "done"
+            except Exception as e:  # noqa: BLE001
+                err = getattr(e, "stderr", b"") or b""
+                job.update(state="error", log=f"{e} " + (err.decode("utf-8", "replace")[-500:] if isinstance(err, bytes) else str(err)))
+            bc.append_journal({"tool": f"panel_{action}", "result": job["state"]})
+
+        threading.Thread(target=run, daemon=True).start()
+        return ok(job=action)
+
     def fix(self, action: str, arg: str = "") -> dict:
-        """Дії з правами адміністратора — через стандартний запит Windows (UAC)."""
+        """Дії з правами адміністратора — через стандартний запит Windows (UAC); встановлення інструментів — без них."""
+        if action in ("install_cc_skills", "install_bsl_ls", "install_java"):
+            return self._install_tool(action)
         if action == "start_service":
             if not re.fullmatch(r"[\w$ .:()-]+", arg or ""):
                 return fail("некоректне імʼя служби")

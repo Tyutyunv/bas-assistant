@@ -23,6 +23,46 @@ from pathlib import Path
 
 APP_DIR = Path(os.environ.get("BAS_ASSISTANT_HOME") or Path(os.environ.get("APPDATA", str(Path.home()))) / "BAS-Assistant")
 LOCATION_FILE = APP_DIR / "location.json"  # {"config": "<шлях до config.json>"} — де шукати налаштування за замовчуванням
+# Сторонні інструменти розробника (cc-1c-skills, BSL Language Server) — окремо від програми й даних
+VENDOR_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "BAS-Assistant" / "vendor"
+CC_SKILLS_REPO = "https://github.com/Nikolay-Shirokov/cc-1c-skills"
+BSL_LS_RELEASES = "https://api.github.com/repos/1c-syntax/bsl-language-server/releases/latest"
+
+
+def _first(paths) -> str:
+    for p in paths:
+        if p and Path(p).exists():
+            return str(p)
+    return ""
+
+
+def _glob_last(patterns: list[str]) -> str:
+    import glob
+    found = []
+    for pat in patterns:
+        found += glob.glob(pat)
+    return sorted(found)[-1] if found else ""
+
+
+def dev_tools(cfg: dict | None = None) -> dict:
+    """Інструменти розробника 1С на цьому компʼютері: скіли cc-1c-skills, Java, BSL Language Server."""
+    t = (cfg or {}).get("tools") or {}
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    cc = _first([t.get("cc_skills"), VENDOR_DIR / "cc-1c-skills", r"C:\1C-AI\tools\cc-1c-skills"])
+    if cc and not (Path(cc) / ".claude" / "skills").is_dir():
+        cc = ""
+    java = t.get("java") or ""
+    if not java or not Path(java).exists():
+        jh = os.environ.get("JAVA_HOME")
+        java = _first([Path(jh) / "bin" / "java.exe" if jh else None]) or _glob_last(
+            [rf"{pf}\Eclipse Adoptium\jdk-2*\bin\java.exe", rf"{pf}\Eclipse Adoptium\jre-2*\bin\java.exe",
+             rf"{pf}\Java\jdk-2*\bin\java.exe", rf"{pf}\Microsoft\jdk-2*\bin\java.exe"]) or (shutil.which("java") or "")
+    bsl = t.get("bsl_ls") if t.get("bsl_ls") and Path(t["bsl_ls"]).exists() else _glob_last(
+        [str(VENDOR_DIR / "bsl-ls" / "bsl-language-server-*-exec.jar"), r"C:\1C-AI\mcp\bsl-language-server-*-exec.jar"])
+    res = {"cc_skills": cc, "java": java, "bsl_ls": bsl}
+    res["bsl_ls_cmd"] = (f'"{java}" -jar "{bsl}" --analyze --srcDir <каталог> --reporter console' if java and bsl else "")
+    res["missing"] = [n for n, k in (("скіли 1С (cc-1c-skills)", cc), ("Java 17+", java), ("BSL Language Server", bsl)) if not k]
+    return res
 
 ACCESS = ("read", "data")
 CONFIRM = ("each", "none")
@@ -262,9 +302,24 @@ def base_view(cfg: dict, reg: dict, bid: str, with_secrets: bool = False) -> dic
         v[k] = prof.get(k, DEFAULT_PROFILE.get(k))
     for k in DEV_FIELDS:
         v[k] = dev.get(k)
+    v["project_dir_auto"] = not v["project_dir"]
+    if not v["project_dir"]:  # робоча папка за замовчуванням — у каталозі даних асистента
+        v["project_dir"] = default_project_dir(cfg, bid)
     v["info"] = prof.get("info") or {}
     v["server_allowed"] = v["type"] != "server" or str(v.get("server", "")).lower() in [s.lower() for s in cfg["servers"]]
     return v
+
+
+def default_project_dir(cfg: dict, bid: str) -> str:
+    return str(Path(cfg.get("data_dir") or APP_DIR) / "projects" / bid)
+
+
+def freeze_project_dirs(cfg: dict) -> None:
+    """Записати явно робочі папки «за замовчуванням» (перед перенесенням каталогу даних, щоб проєкти не загубились)."""
+    for bid, prof in cfg["bases"].items():
+        dev = prof.setdefault("dev", {})
+        if not dev.get("project_dir"):
+            dev["project_dir"] = default_project_dir(cfg, bid)
 
 
 def _rank(seq, v):

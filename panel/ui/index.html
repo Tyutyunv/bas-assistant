@@ -262,20 +262,27 @@ function drawEditor(err) {
       ? `<label class="chk"><input type="checkbox" data-k="allow_server"> Дозволити сервер «${esc(E.server)}» — на ньому лише копії</label>` : ""}
     <button class="btn small" onclick="etest()">Перевірити підключення</button> <span id="etest" class="muted"></span>`;
   if (etab === "access") body = `
+    <div class="field"><label>Що дозволено асистенту</label><div class="choice">${PRESETS.map(p => `<label><input type="radio" name="preset" ${presetOf(E) === p.id ? "checked" : ""} onchange="esave();applyPreset('${p.id}')"> <b>${p.t}</b><div class="muted">${p.d}</div></label>`).join("")}</div></div>
+    <details ${presetOf(E) ? "" : "open"}><summary class="muted" style="cursor:pointer;margin:6px 0">Детально</summary>
     <div class="field"><label>Дані</label>${radio("access", [["read", "Лише читання", "структура, запити, аналіз"], ["data", "Зміна даних", "пробний запуск → застосування; усе в журналі"]])}</div>
     ${E.access === "data" ? `<div class="field"><label>Підтвердження змін даних</label>${radio("confirm", [["each", "Питати щоразу", "агент показує код і чекає згоди"], ["none", "Не питати", "після успішного пробного запуску застосовує сам"]])}</div>` : ""}
     <div class="field"><label>Конфігурація</label>${radio("config_access", [["none", "Не чіпати"], ["read", "Аналіз", "вивантажувати й читати"], ["edit", "Правки у файлах", "змінювати XML, у базу не завантажувати"], ["load", "Завантаження в базу", "після перевірок — у цю копію"]])}</div>
-    <label class="chk"><input type="checkbox" data-k="extensions" ${E.extensions ? "checked" : ""}> Дозволити встановлювати в базу розширення й зовнішні обробки</label>`;
+    <label class="chk"><input type="checkbox" data-k="extensions" ${E.extensions ? "checked" : ""}> Дозволити встановлювати в базу розширення й зовнішні обробки</label></details>`;
   if (etab === "dev") body = `
     <div class="field"><label>Робоча папка проєкту</label><div style="display:flex;gap:6px"><input data-k="project_dir" value="${esc(E.project_dir)}" placeholder="D:\\Проєкти\\${esc(E.id)}"><button class="btn" onclick="ebrowse('project_dir')">Огляд…</button></div>
       <div class="hint">Тут XML-вивантаження (src\\cf), git і файли для агентів (AGENTS.md, скіли).</div></div>
     <div class="field"><label>Як робити доробки</label>${radio("approach", [["config", "У конфігурації", "з префіксом і маркерами"], ["extension", "Розширенням", "типову не чіпати"], ["external", "Зовнішніми обробками", "конфігурацію не змінювати"]])}</div>
+    <div class="field"><label>Маркери доробок у коді</label>
+      <div class="muted">${E.marker_begin ? `${esc(E.marker_begin)} … ${esc(E.marker_end || "")}` : "не задано"}${E.prefix ? `, префікс ${esc(E.prefix)}` : ""}
+        <button class="btn small" onclick="edetect()">Визначити з коду</button> <span id="edetect" class="muted"></span></div></div>
+    <details><summary class="muted" style="cursor:pointer;margin:6px 0">Додатково: префікс, маркери, перевірки</summary>
     <div class="grid2">${input("prefix", "Префікс доробок", "Дор_")}<div></div>${input("marker_begin", "Маркер початку змін", "//Доробка")}${input("marker_end", "Маркер кінця змін", "//КонецДоробки")}</div>
     <div class="field"><label>Обовʼязкові перевірки після правок</label>
       <label class="chk"><input type="checkbox" data-k="checks.bsl_ls" ${E.checks?.bsl_ls ? "checked" : ""}> BSL Language Server</label>
       <label class="chk"><input type="checkbox" data-k="checks.syntax" ${E.checks?.syntax ? "checked" : ""}> Синтакс-контроль платформою</label>
-      <label class="chk"><input type="checkbox" data-k="checks.tests" ${E.checks?.tests ? "checked" : ""}> Тести YaXUnit</label></div>
-    <label class="chk"><input type="checkbox" data-k="commit_before" ${E.commit_before ? "checked" : ""}> Робити коміт у git перед правками</label>`;
+      ${is82(E) ? `<div class="hint">Тести YaXUnit недоступні: режим сумісності 8.2 (немає розширень).</div>`
+        : `<label class="chk"><input type="checkbox" data-k="checks.tests" ${E.checks?.tests ? "checked" : ""}> Тести YaXUnit (потрібне розширення YaXUnit у базі)</label>`}</div>
+    <label class="chk"><input type="checkbox" data-k="commit_before" ${E.commit_before ? "checked" : ""}> Робити коміт у git перед правками</label></details>`;
   if (etab === "rules") body = `
     <div class="field"><label>Правила для AI щодо цієї бази</label>
       <textarea data-k="rules" placeholder="Наприклад:&#10;- модулі Партнер_* навмисні, ліцензія є, не відкочувати;&#10;- документи типові, доробки лише в підписках на події;&#10;- звіти робимо зовнішніми, кладемо в epf\\.">${esc(E.rules || "")}</textarea>
@@ -287,6 +294,27 @@ function drawEditor(err) {
     <div class="actions"><button class="btn" onclick="closeEditor()">Скасувати</button>
       <span><label class="chk" style="display:inline-flex;margin-right:12px"><input type="checkbox" id="regen" checked> оновити файли проєкту</label>
       <button class="btn primary" onclick="esubmit()">Зберегти</button></span></div>`;
+}
+const PRESETS = [
+  { id: "analysis", t: "Аналіз", d: "читати дані й конфігурацію, вивантажувати XML; нічого не змінювати",
+    v: { access: "read", confirm: "each", config_access: "read", extensions: false } },
+  { id: "dev", t: "Розробка на копії", d: "правити конфігурацію у файлах і завантажувати в цю копію; дані — лише читання",
+    v: { access: "read", confirm: "each", config_access: "load", extensions: false } },
+  { id: "full", t: "Повний доступ на копії", d: "ще й змінювати дані (з підтвердженням) і встановлювати розширення",
+    v: { access: "data", confirm: "each", config_access: "load", extensions: true } },
+];
+const presetOf = e => (PRESETS.find(p => Object.entries(p.v).every(([k, v]) => (e[k] ?? "") === v)) || {}).id || "";
+function applyPreset(id) { Object.assign(E, PRESETS.find(p => p.id === id).v); drawEditor(); }
+const is82 = e => /8[._][12]/.test(String(e.info?.compatibility || ""));
+async function edetect() {
+  esave(); $("edetect").textContent = "Шукаю в модулях…";
+  const r = await api.detect_markers(E.id);
+  if (!r.ok) { $("edetect").textContent = r.error; return; }
+  if (!r.marker_begin && !r.prefix) { $("edetect").textContent = `не знайдено (переглянуто модулів: ${r.files})`; return; }
+  if (r.marker_begin) { E.marker_begin = r.marker_begin; E.marker_end = r.marker_end; }
+  if (r.prefix) E.prefix = r.prefix;
+  drawEditor();
+  $("edetect").textContent = `знайдено ${r.found} блоків` + (r.candidates.length > 1 ? `; інші варіанти: ${r.candidates.slice(1, 3).map(c => `${c.begin} … ${c.end} (${c.count})`).join(", ")}` : "");
 }
 async function ebrowse(k) { esave(); const p = await api.browse_folder(); if (p) { E[k] = p; drawEditor(); } }
 async function etest() { esave(); $("etest").textContent = "Підключаюсь…"; const r = await api.test_new(E); $("etest").textContent = r.ok ? `✓ «${r.synonym || r.config}» ${r.version || ""}, форми: ${r.forms}` : "✗ " + r.error; if (r.ok) E.info = { config: r.config, synonym: r.synonym, version: r.version, platform: r.platform, compatibility: r.compatibility, forms: r.forms, checked: new Date().toISOString().slice(0, 19) }; }
@@ -535,6 +563,18 @@ async function doFix(f) {
   if (f.action === "goto") return render(f.arg);
   const r = await api.fix(f.action, f.arg || "");
   if (!r.ok) return toast("Не виконано: " + r.error);
+  if (r.job) {  // встановлення інструменту у фоні
+    toast("Встановлюю… це може тривати кілька хвилин");
+    const poll = setInterval(async () => {
+      const j = await api.job_status(r.job);
+      if (j.state === "running") return;
+      clearInterval(poll);
+      toast(j.state === "done" ? "Готово: " + (j.result || "") + ". Оновіть файли проєктів баз (меню бази → «Оновити файли проєкту»)."
+                               : "Не вдалося: " + (j.log || "").slice(-200));
+      if (current === "health") render("health");
+    }, 4000);
+    return;
+  }
   toast("Виконується… перевірю ще раз за кілька секунд"); setTimeout(() => current === "health" && render("health"), 5000);
 }
 

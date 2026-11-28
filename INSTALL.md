@@ -13,9 +13,9 @@
 
 2. **Запусти в PowerShell** (команда завантажує, розгортає, підключає агентів і відкриває Пульт):
    ```powershell
-   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tyutyunv/bas-assistant/main/install.ps1))) -DataDir 'D:\BAS-Assistant'
+   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tyutyunv/bas-assistant/main/install.ps1).TrimStart([char]0xFEFF))) -DataDir 'D:\BAS-Assistant'
    ```
-   - **Репозиторій поки приватний:** якщо `irm` повертає 404, користувач має доступ через GitHub — тоді:
+   - **Якщо `irm` недоступний** (404, проксі, заборона завантаження скриптів) — встановлення через git:
      ```powershell
      git clone https://github.com/Tyutyunv/bas-assistant "$env:LOCALAPPDATA\BAS-Assistant\app"
      powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\BAS-Assistant\app\install.ps1" -DataDir 'D:\BAS-Assistant'

@@ -2,7 +2,7 @@
   BAS Асистент — встановлення однією командою.
 
   З інтернету (запускає AI-агент або людина в PowerShell):
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tyutyunv/bas-assistant/main/install.ps1))) -DataDir 'D:\BAS-Assistant'
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tyutyunv/bas-assistant/main/install.ps1).TrimStart([char]0xFEFF))) -DataDir 'D:\BAS-Assistant'
 
   З локальної копії репозиторію:
     powershell -ExecutionPolicy Bypass -File install.ps1 -DataDir 'D:\BAS-Assistant'

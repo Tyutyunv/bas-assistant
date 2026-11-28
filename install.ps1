@@ -29,10 +29,15 @@ param(
     [switch]$NoPanel,
     [switch]$NoShortcut
 )
-$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 function Step($t) { Write-Host "==> $t" -ForegroundColor Cyan }
-function Fail($t) { Write-Host "BAS_SETUP_RESULT $(@{ok=$false; error=$t} | ConvertTo-Json -Compress)"; exit 1 }
+function Fail($t) { throw "BAS_FAIL:$t" }
+# Скрипт можна запустити як файл (-File) або з памʼяті (irm | scriptblock) у сесії агента.
+# Тому: без 'exit' посеред скрипта (закрив би PowerShell агента) і без Stop для зовнішніх програм
+# (git/pip пишуть звичайні повідомлення в stderr, а PowerShell 5.1 вважає їх помилками).
+$ErrorActionPreference = 'Continue'
+$code = 1
+try {
 
 # ── 1. Python 3.10+ (64-bit) ──
 Step 'Перевіряю Python'
@@ -69,14 +74,14 @@ if ($isLocal -and ((Resolve-Path $here).Path -eq (Resolve-Path -LiteralPath $Ins
     robocopy $here $InstallDir /MIR /XD .git .venv __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { Fail "не вдалося скопіювати файли (robocopy $LASTEXITCODE)" }
 } elseif (Get-Command git -ErrorAction SilentlyContinue) {
-    if (Test-Path (Join-Path $InstallDir '.git')) { Step 'Оновлюю програму (git pull)'; git -C $InstallDir pull --ff-only | Out-Host }
-    else { Step "Завантажую програму (git clone) в $InstallDir"; git clone --depth 1 -b $Branch $Repo $InstallDir | Out-Host }
+    if (Test-Path (Join-Path $InstallDir '.git')) { Step 'Оновлюю програму (git pull)'; git -C $InstallDir pull --ff-only 2>&1 | ForEach-Object { "    $_" } | Out-Host }
+    else { Step "Завантажую програму (git clone) в $InstallDir"; git clone -q --depth 1 -b $Branch $Repo $InstallDir 2>&1 | ForEach-Object { "    $_" } | Out-Host }
     if ($LASTEXITCODE) { Fail 'git не зміг завантажити репозиторій' }
 } else {
     Step 'Завантажую програму (zip)'
     $zip = Join-Path $env:TEMP 'bas-assistant.zip'; $tmp = Join-Path $env:TEMP ('bas-assistant-' + [guid]::NewGuid())
-    Invoke-WebRequest "$Repo/archive/refs/heads/$Branch.zip" -OutFile $zip -UseBasicParsing
-    Expand-Archive $zip $tmp -Force
+    Invoke-WebRequest "$Repo/archive/refs/heads/$Branch.zip" -OutFile $zip -UseBasicParsing -ErrorAction Stop
+    Expand-Archive $zip $tmp -Force -ErrorAction Stop
     $src = Get-ChildItem $tmp -Directory | Select-Object -First 1
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
     robocopy $src.FullName $InstallDir /MIR /XD .venv /NFL /NDL /NJH /NJS /NP | Out-Null
@@ -88,8 +93,8 @@ $venv = Join-Path $InstallDir '.venv'
 if (-not (Test-Path "$venv\Scripts\python.exe")) { Step 'Створюю середовище Python'; & $py -m venv $venv; if ($LASTEXITCODE) { Fail 'не вдалося створити venv' } }
 $vpy = "$venv\Scripts\python.exe"
 Step 'Встановлюю бібліотеки (mcp, pywin32, comtypes, pywebview)'
-& $vpy -m pip install --disable-pip-version-check -q --upgrade pip | Out-Null
-& $vpy -m pip install --disable-pip-version-check -q -r (Join-Path $InstallDir 'requirements.txt')
+& $vpy -m pip install --disable-pip-version-check -q --upgrade pip 2>&1 | Out-Null
+& $vpy -m pip install --disable-pip-version-check -q -r (Join-Path $InstallDir 'requirements.txt') 2>&1 | ForEach-Object { "    $_" } | Out-Host
 if ($LASTEXITCODE) { Fail 'pip не зміг встановити бібліотеки (перевірте інтернет)' }
 
 # ── 4. Налаштування, агенти, ярлики, Пульт ──
@@ -100,4 +105,12 @@ if ($NoPanel) { $args2 += '--no-panel' }
 if ($NoShortcut) { $args2 += '--no-shortcut' }
 $env:PYTHONIOENCODING = 'utf-8'
 & $vpy @args2
-exit $LASTEXITCODE
+$code = $LASTEXITCODE
+
+} catch {
+    $msg = "$($_.Exception.Message)"
+    $err = if ($msg.StartsWith('BAS_FAIL:')) { $msg.Substring(9) } else { "неочікувана помилка: $msg" }
+    Write-Host "BAS_SETUP_RESULT $(@{ok=$false; error=$err} | ConvertTo-Json -Compress)"
+    $code = 1
+}
+if ($PSCommandPath) { exit $code } else { $global:LASTEXITCODE = $code }

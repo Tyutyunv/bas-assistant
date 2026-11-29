@@ -54,7 +54,7 @@ def dev_tools(cfg: dict | None = None) -> dict:
     java = t.get("java") or ""
     if not java or not Path(java).exists():
         jh = os.environ.get("JAVA_HOME")
-        java = _first([Path(jh) / "bin" / "java.exe" if jh else None]) or _glob_last(
+        java = _first([VENDOR_DIR / "java" / "bin" / "java.exe", Path(jh) / "bin" / "java.exe" if jh else None]) or _glob_last(
             [rf"{pf}\Eclipse Adoptium\jdk-2*\bin\java.exe", rf"{pf}\Eclipse Adoptium\jre-2*\bin\java.exe",
              rf"{pf}\Java\jdk-2*\bin\java.exe", rf"{pf}\Microsoft\jdk-2*\bin\java.exe"]) or (shutil.which("java") or "")
     bsl = t.get("bsl_ls") if t.get("bsl_ls") and Path(t["bsl_ls"]).exists() else _glob_last(

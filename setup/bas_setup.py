@@ -38,6 +38,15 @@ def pythonw_exe() -> Path:
     return w if w.exists() else python_exe()
 
 
+def desktop_dir() -> Path:
+    """Робочий стіл із налаштувань Windows (може бути перенесений, напр. в OneDrive)."""
+    try:
+        import win32com.client
+        return Path(win32com.client.Dispatch("WScript.Shell").SpecialFolders("Desktop"))
+    except Exception:  # noqa: BLE001
+        return Path(os.environ.get("USERPROFILE", "")) / "Desktop"
+
+
 def shortcut(target: Path, args: str, lnk: Path, workdir: Path, desc: str) -> None:
     import win32com.client
     sh = win32com.client.Dispatch("WScript.Shell")
@@ -93,12 +102,12 @@ def init(a) -> dict:
 
     shortcuts = []
     if not a.no_shortcut:
-        for folder in (Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+        for folder in (desktop_dir(),
                        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"):
             if folder.exists():
                 lnk = folder / "BAS Асистент — Пульт.lnk"
                 try:
-                    shortcut(pythonw_exe(), f'"{PANEL}"', lnk, ROOT, "BAS Асистент — налаштування, журнал, запити")
+                    shortcut(pythonw_exe(), f'"{PANEL}" "--config={cfg_path}"', lnk, ROOT, "BAS Асистент — налаштування, журнал, запити")
                     shortcuts.append(str(lnk))
                 except Exception as e:  # noqa: BLE001
                     skipped.append(f"ярлик {folder}: {e}")

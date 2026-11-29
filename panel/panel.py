@@ -3,7 +3,7 @@
 Нативне вікно (pywebview + WebView2), інтерфейс — ui/index.html, звʼязок із Python — через js_api.
 Мережевих портів не відкриває. Усе, що робиться тут, — дії людини (зокрема підтвердження запитів асистента).
 
-Запуск: pythonw panel.py [--page=requests]
+Запуск: pythonw panel.py [--page=requests] [--config=<шлях до налаштувань>]
 """
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -26,8 +25,12 @@ import webview
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "bridge"))
+for _a in sys.argv[1:]:  # ярлик передає шлях до налаштувань явно
+    if _a.startswith("--config="):
+        os.environ["BAS_ASSISTANT_CONFIG"] = _a.split("=", 1)[1]
 import bas_config as bc  # noqa: E402
 import bas_project  # noqa: E402
+import bas_tools  # noqa: E402
 
 BRIDGE = ROOT / "bridge" / "bas_bridge.py"
 EXEC_EPF = ROOT / "bridge" / "epf" / "build" / "BASAssistantExec.epf"
@@ -471,7 +474,7 @@ class Api:
             None if tools["cc_skills"] else {"action": "install_cc_skills", "label": "Встановити"})
         add("ok" if tools["java"] else "warn", "Java (для BSL Language Server)",
             tools["java"] or "Не знайдено. Потрібна для перевірки коду BSL Language Server.",
-            None if tools["java"] else {"action": "install_java", "label": "Встановити (winget)"})
+            None if tools["java"] else {"action": "install_java", "label": "Встановити"})
         add("ok" if tools["bsl_ls"] else "warn", "BSL Language Server",
             tools["bsl_ls"] or "Не знайдено. Це обовʼязкова перевірка коду після правок.",
             None if tools["bsl_ls"] else {"action": "install_bsl_ls", "label": "Завантажити"})
@@ -507,50 +510,12 @@ class Api:
 
         def run():
             try:
-                bc.VENDOR_DIR.mkdir(parents=True, exist_ok=True)
-                if action == "install_cc_skills":
-                    dst = bc.VENDOR_DIR / "cc-1c-skills"
-                    if shutil.which("git"):
-                        if (dst / ".git").exists():
-                            subprocess.run(["git", "-C", str(dst), "pull", "--ff-only"], check=True, capture_output=True,
-                                           timeout=600, creationflags=NO_WINDOW)
-                        else:
-                            subprocess.run(["git", "clone", "-q", "--depth", "1", bc.CC_SKILLS_REPO, str(dst)],
-                                           check=True, capture_output=True, timeout=600, creationflags=NO_WINDOW)
-                    else:
-                        import io
-                        import urllib.request
-                        import zipfile
-                        data = urllib.request.urlopen(f"{bc.CC_SKILLS_REPO}/archive/HEAD.zip", timeout=300).read()
-                        tmp = bc.VENDOR_DIR / "cc-1c-skills.tmp"
-                        shutil.rmtree(tmp, ignore_errors=True)
-                        zipfile.ZipFile(io.BytesIO(data)).extractall(tmp)
-                        shutil.rmtree(dst, ignore_errors=True)
-                        next(tmp.iterdir()).rename(dst)
-                        shutil.rmtree(tmp, ignore_errors=True)
-                    req = dst / "requirements.txt"
-                    if req.exists():
-                        subprocess.run([python_exe(), "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", str(req)],
-                                       check=True, capture_output=True, timeout=900, creationflags=NO_WINDOW)
-                    job["result"] = str(dst)
-                elif action == "install_bsl_ls":
-                    import urllib.request
-                    rel = json.loads(urllib.request.urlopen(bc.BSL_LS_RELEASES, timeout=60).read())
-                    asset = next(a for a in rel["assets"] if a["name"].endswith("-exec.jar"))
-                    out = bc.VENDOR_DIR / "bsl-ls" / asset["name"]
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    urllib.request.urlretrieve(asset["browser_download_url"], out)
-                    job["result"] = str(out)
-                elif action == "install_java":
-                    subprocess.run(["winget", "install", "--id", "EclipseAdoptium.Temurin.21.JDK", "-e", "--scope", "user",
-                                    "--accept-package-agreements", "--accept-source-agreements"],
-                                   check=True, capture_output=True, timeout=1800, creationflags=NO_WINDOW)
-                    job["result"] = "Java 21"
+                job["result"] = bas_tools.install(action, python_exe())
                 job["state"] = "done"
             except Exception as e:  # noqa: BLE001
-                err = getattr(e, "stderr", b"") or b""
-                job.update(state="error", log=f"{e} " + (err.decode("utf-8", "replace")[-500:] if isinstance(err, bytes) else str(err)))
-            bc.append_journal({"tool": f"panel_{action}", "result": job["state"]})
+                job.update(state="error", log=str(e) or type(e).__name__)
+            bc.append_journal({"tool": f"panel_{action}", "result": job["state"],
+                               **({"error": job["log"]} if job["state"] == "error" else {})})
 
         threading.Thread(target=run, daemon=True).start()
         return ok(job=action)

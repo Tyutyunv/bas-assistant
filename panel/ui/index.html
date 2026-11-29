@@ -570,7 +570,7 @@ async function doFix(f) {
       if (j.state === "running") return;
       clearInterval(poll);
       toast(j.state === "done" ? "Готово: " + (j.result || "") + ". Оновіть файли проєктів баз (меню бази → «Оновити файли проєкту»)."
-                               : "Не вдалося: " + (j.log || "").slice(-200));
+                               : "Не вдалося: " + (j.log || "").slice(0, 500));
       if (current === "health") render("health");
     }, 4000);
     return;

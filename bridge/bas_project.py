@@ -297,7 +297,8 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
         bc.write_json(project / ".v8-project.json", {"v8path": d.get("v8path") or bc.default_v8path(reg), "default": bid,
                                                      "databases": [{**d, "configSrc": str(project / "src" / "cf")}]})
         written.append(".v8-project.json")
-    _gitignore(project, [".v8-project.json", ".v8-project.json.bak", "dump.log"])
+    # скіли агентів генеруються (оновлюються з Пульта) — у git не потрібні
+    _gitignore(project, [".v8-project.json", ".v8-project.json.bak", "dump.log", *[f"{SKILL_DIRS[k]}/" for k in sorted(want)]])
 
     projects = cfg["agents"]["projects"]
     if str(project) not in projects:

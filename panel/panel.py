@@ -10,6 +10,7 @@ from __future__ import annotations
 import csv
 import ctypes
 import datetime as dt
+import functools
 import importlib.util
 import json
 import os
@@ -29,6 +30,7 @@ for _a in sys.argv[1:]:  # ярлик передає шлях до налашт�
     if _a.startswith("--config="):
         os.environ["BAS_ASSISTANT_CONFIG"] = _a.split("=", 1)[1]
 import bas_config as bc  # noqa: E402
+import bas_guard  # noqa: E402
 import bas_project  # noqa: E402
 import bas_tools  # noqa: E402
 
@@ -43,6 +45,49 @@ VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip() if (ROOT / "VER
 def python_exe() -> str:
     exe = Path(sys.executable)
     return str(exe.with_name("python.exe")) if exe.name.lower() == "pythonw.exe" else str(exe)
+
+
+TITLE = "BAS Асистент — Пульт"
+
+
+def _side_file(suffix: str) -> Path:
+    p = bc.config_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p.with_name(p.name + suffix)
+
+
+def single_instance(page: str):
+    """Одне вікно Пульта на ці налаштування. Якщо вже відкрито — показати його на потрібній сторінці (None)."""
+    import msvcrt
+    f = open(_side_file(".panel.lock"), "a+b")  # noqa: SIM115 — тримаємо відкритим, поки працює Пульт
+    try:
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        return f
+    except OSError:
+        f.close()
+    _side_file(".panel.goto").write_text(page, encoding="utf-8")
+    u = ctypes.windll.user32
+    u.FindWindowW.restype = ctypes.c_void_p
+    hwnd = ctypes.c_void_p(u.FindWindowW(None, TITLE))
+    if hwnd:
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, 9)  # SW_RESTORE
+        u.SetForegroundWindow(hwnd)
+        u.FlashWindow(hwnd, True)
+    return None
+
+
+def locked(fn):
+    """Дія змінює налаштування: читання, перевірка й запис — під спільним із Мостом блокуванням."""
+    @functools.wraps(fn)
+    def wrap(*a, **kw):
+        try:
+            with bc.locked():
+                return fn(*a, **kw)
+        except bc.ConfigError as e:
+            return fail(e)
+    return wrap
 
 
 def ok(**kw) -> dict:
@@ -64,6 +109,16 @@ class Api:
         cfg, path = bc.load()
         return cfg, path, bc.load_registry(cfg, path)
 
+    def _goto(self) -> str:
+        """Сторінка, яку попросив відкрити інший запуск Пульта (одноразово)."""
+        f = _side_file(".panel.goto")
+        try:
+            page = f.read_text(encoding="utf-8").strip() if f.exists() else ""
+            f.unlink(missing_ok=True)
+            return page
+        except OSError:
+            return ""
+
     def start_page(self) -> str:
         return self._page
 
@@ -82,8 +137,8 @@ class Api:
                 bases.append(v)
             unlinked = [{k: d.get(k, "") for k in ("id", "name", "type", "path", "server", "ref", "user")}
                         for d in reg["databases"] if d["id"] not in cfg["bases"]]
-            pending = [r for r in bc.load_requests(cfg, path) if r["status"] == "pending"]
-            return ok(config=str(path), data_dir=str(bc.data_dir(cfg, path)), bases=bases, unlinked=unlinked,
+            pending = [r for r in bc.load_requests(cfg, path) if r["status"] == "pending" and not bc.stale_reason(cfg, reg, r)]
+            return ok(pending_ids=[r["id"] for r in pending], goto=self._goto(), config=str(path), data_dir=str(bc.data_dir(cfg, path)), bases=bases, unlinked=unlinked,
                       servers=cfg["servers"], pending=len(pending), version=VERSION,
                       default_v8path=bc.default_v8path(reg))
         except Exception as e:  # noqa: BLE001
@@ -113,10 +168,15 @@ class Api:
         if not db:
             return fail("бази немає в реєстрі підключень")
         res = self._probe(db)
-        if res.get("ok") and bid in cfg["bases"]:
+        if res.get("ok"):
             res["checked"] = dt.datetime.now().isoformat(timespec="seconds")
-            cfg["bases"][bid]["info"] = {k: res.get(k) for k in ("config", "synonym", "version", "platform", "compatibility", "forms", "checked")}
-            bc.save(cfg, path)
+            with bc.locked():  # перевірка триває до 3 хв: записуємо у свіжі налаштування і лише для тієї самої бази
+                fresh, fpath, freg = self._ctx()
+                same = [(self._db(freg, bid) or {}).get(k) == db.get(k) for k in bc.IDENTITY_FIELDS]
+                if bid in fresh["bases"] and all(same):
+                    fresh["bases"][bid]["info"] = {k: res.get(k) for k in ("config", "synonym", "version", "platform",
+                                                                           "compatibility", "forms", "checked")}
+                    bc.save(fresh, fpath)
         return res
 
     def test_new(self, form: dict) -> dict:
@@ -129,6 +189,7 @@ class Api:
         return self._probe(db)
 
     # ───── бази (дії людини — застосовуються одразу) ─────
+    @locked
     def save_base(self, form: dict) -> dict:
         try:
             bid = str(form.get("id", "")).strip().lower()
@@ -160,6 +221,7 @@ class Api:
         except Exception as e:  # noqa: BLE001
             return fail(e)
 
+    @locked
     def remove_base(self, bid: str) -> dict:
         cfg, path, _ = self._ctx()
         if bc.remove(cfg, bid):
@@ -209,6 +271,9 @@ class Api:
         if not v["project_dir"]:
             return fail("спершу вкажіть робочу папку проєкту (вкладка «Розробка»)")
         out = Path(v["project_dir"]) / "src" / "cf"
+        problem = bas_guard.local_changes_error(out)
+        if problem:
+            return fail(problem)
         out.mkdir(parents=True, exist_ok=True)
         log = Path(v["project_dir"]) / "dump.log"
         args = self._v8_args(db)
@@ -248,12 +313,13 @@ class Api:
 
     # ───── запити асистента на дозвіл ─────
     def requests(self) -> dict:
-        cfg, path, reg = self._ctx()
-        reqs = sorted(bc.load_requests(cfg, path), key=lambda r: r["ts"], reverse=True)
-        for r in reqs:
-            r["is_new_base"] = not cfg["bases"].get(r["base"], {}).get("copy")
-            r["current"] = bc.base_view(cfg, reg, r["base"]) if r["base"] in cfg["bases"] else {}
-        return ok(requests=reqs[:100])
+        try:
+            with bc.locked():
+                cfg, path, reg = self._ctx()
+                reqs = bc.refresh_requests(cfg, path, reg)
+            return ok(requests=sorted(reqs, key=lambda r: r["ts"], reverse=True)[:100])
+        except Exception as e:  # noqa: BLE001
+            return {**fail(e), "requests": []}
 
     def resolve_request(self, rid: str, approve: bool, extra: dict | None = None) -> dict:
         try:
@@ -292,6 +358,7 @@ class Api:
                   servers=cfg["servers"], limits=cfg["limits"], has_data_dir=bool(cfg.get("data_dir")),
                   install_dir=str(ROOT), version=VERSION)
 
+    @locked
     def save_settings(self, form: dict) -> dict:
         try:
             cfg, path = bc.load()
@@ -306,6 +373,7 @@ class Api:
         except Exception as e:  # noqa: BLE001
             return fail(e)
 
+    @locked
     def move_data_dir(self, new_dir: str) -> dict:
         """Переносить налаштування, журнал і запити в новий каталог даних і перепідключає агентів."""
         try:
@@ -405,12 +473,14 @@ class Api:
         folder = self.browse_folder()
         if not folder:
             return {"ok": False}
-        cfg, path = bc.load()
-        if folder not in cfg["agents"]["projects"]:
-            cfg["agents"]["projects"].append(folder)
-            bc.save(cfg, path)
+        with bc.locked():  # після вибору папки: вікно вибору може бути відкрите довго
+            cfg, path = bc.load()
+            if folder not in cfg["agents"]["projects"]:
+                cfg["agents"]["projects"].append(folder)
+                bc.save(cfg, path)
         return ok()
 
+    @locked
     def remove_project(self, folder: str) -> dict:
         cfg, path = bc.load()
         if folder in cfg["agents"]["projects"]:
@@ -430,7 +500,7 @@ class Api:
             reg = bc.load_registry(cfg, path)
             add("ok" if path.exists() else "warn", "Налаштування асистента",
                 str(path) if path.exists() else f"Файлу ще немає — зʼявиться після додавання першої бази ({path})")
-            pending = len([r for r in bc.load_requests(cfg, path) if r["status"] == "pending"])
+            pending = len([r for r in bc.load_requests(cfg, path) if r["status"] == "pending" and not bc.stale_reason(cfg, reg, r)])
             if pending:
                 add("warn", "Запити асистента", f"Чекають вашого рішення: {pending}", {"action": "goto", "arg": "requests", "label": "Переглянути"})
         except Exception as e:  # noqa: BLE001
@@ -541,8 +611,11 @@ class Api:
 
 def main() -> None:
     page = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--page=")), "bases")
+    lock = single_instance(page)
+    if lock is None:
+        return
     api = Api(page)
-    win = webview.create_window("BAS Асистент — Пульт", url=str(UI), js_api=api, width=1240, height=800, min_size=(940, 580))
+    win = webview.create_window(TITLE, url=str(UI), js_api=api, width=1240, height=800, min_size=(940, 580))
     api._window = win
     webview.start(private_mode=False, storage_path=str(bc.APP_DIR / "webview"))
 

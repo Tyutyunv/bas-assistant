@@ -84,7 +84,7 @@ def agents_md(v: dict) -> str:
         "## Що дозволено",
         f"- Дані: {'читання й зміна через `preview_code` → `apply_code`' if v.get('access') == 'data' else 'лише читання (`run_query`, `describe_object`)'}"
         + (" — після успішного пробного запуску застосовувати без окремого підтвердження" if v.get("access") == "data" and v.get("confirm") == "none"
-           else " — кожну зміну показати користувачу й дочекатися згоди" if v.get("access") == "data" else ""),
+           else " — кожну зміну схвалює людина в Пульті (`apply_code` сам чекає рішення; згода в чаті його не замінює)" if v.get("access") == "data" else ""),
         f"- Конфігурація: {CONFIG_ACCESS_TEXT.get(v.get('config_access', 'read'), '')}",
         f"- Розширення й зовнішні обробки встановлювати в базу: {'так' if v.get('extensions') else '**ні**'}",
         "",
@@ -300,9 +300,10 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
     # скіли агентів генеруються (оновлюються з Пульта) — у git не потрібні
     _gitignore(project, [".v8-project.json", ".v8-project.json.bak", "dump.log", *[f"{SKILL_DIRS[k]}/" for k in sorted(want)]])
 
-    projects = cfg["agents"]["projects"]
-    if str(project) not in projects:
-        projects.append(str(project))
-        bc.save(cfg, path)
+    with bc.locked():  # генерація триває довго: записуємо у свіжі налаштування, а не в копію зі старту
+        fresh, fpath = bc.load(path)
+        if str(project) not in fresh["agents"]["projects"]:
+            fresh["agents"]["projects"].append(str(project))
+            bc.save(fresh, fpath)
     bc.append_journal({"tool": "project_files", "base": bid, "dir": str(project), "written": written})
     return {"dir": str(project), "written": written, "skipped": skipped}

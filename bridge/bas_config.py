@@ -14,11 +14,15 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import shutil
+import threading
+import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 APP_DIR = Path(os.environ.get("BAS_ASSISTANT_HOME") or Path(os.environ.get("APPDATA", str(Path.home()))) / "BAS-Assistant")
@@ -60,7 +64,7 @@ def dev_tools(cfg: dict | None = None) -> dict:
     bsl = t.get("bsl_ls") if t.get("bsl_ls") and Path(t["bsl_ls"]).exists() else _glob_last(
         [str(VENDOR_DIR / "bsl-ls" / "bsl-language-server-*-exec.jar"), r"C:\1C-AI\mcp\bsl-language-server-*-exec.jar"])
     res = {"cc_skills": cc, "java": java, "bsl_ls": bsl}
-    res["bsl_ls_cmd"] = (f'"{java}" -jar "{bsl}" --analyze --srcDir <каталог> --reporter console' if java and bsl else "")
+    res["bsl_ls_cmd"] = (f'"{java}" -jar "{bsl}" --analyze --srcDir <каталог> --workspaceDir <каталог> --reporter console' if java and bsl else "")
     res["missing"] = [n for n, k in (("скіли 1С (cc-1c-skills)", cc), ("Java 17+", java), ("BSL Language Server", bsl)) if not k]
     return res
 
@@ -133,7 +137,14 @@ def write_json(p: Path, data, backup_dir: Path | None = None) -> None:
             shutil.copy2(p, p.with_name(p.name + ".bak"))
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    for i in range(20):  # файл може на мить читати інший процес (Міст, Пульт)
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:
+            if i == 19:
+                raise
+            time.sleep(0.05)
 
 
 def _trim_backups(d: Path, name: str, keep: int = 30) -> None:
@@ -194,6 +205,50 @@ def load(path: Path | None = None) -> tuple[dict, Path]:
         if not cfg["panel"]:
             cfg.pop("panel")
     return cfg, path
+
+
+_lock = threading.RLock()
+_lock_depth = 0
+
+
+@contextmanager
+def locked(timeout: float = 15):
+    """Спільне блокування налаштувань для Мосту й Пульта (різні процеси).
+
+    Усередині: перечитати налаштування → перевірити → записати. Інакше процес зі старою копією
+    міг би повернути права чи шлях, які людина щойно змінила або схвалила.
+    Файл лежить поруч із налаштуваннями: %APPDATA% у Claude Desktop із Microsoft Store — окрема копія.
+    """
+    global _lock_depth
+    import msvcrt
+    with _lock:
+        if _lock_depth:
+            _lock_depth += 1
+            try:
+                yield
+            finally:
+                _lock_depth -= 1
+            return
+        p = config_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p.with_name(p.name + ".lock"), "a+b") as f:
+            end = time.monotonic() + timeout
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() > end:
+                        raise ConfigError("налаштування зайняті іншим процесом — спробуйте ще раз") from None
+                    time.sleep(0.05)
+            _lock_depth = 1
+            try:
+                yield
+            finally:
+                _lock_depth = 0
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def data_dir(cfg: dict, path: Path) -> Path:
@@ -418,41 +473,187 @@ def remove(cfg: dict, bid: str) -> bool:
 
 # ───────────────────────────── запити на дозвіл ─────────────────────────────
 
+# Запит — незмінна картка: що саме за база (знімок), що зміниться (before → after), для коду — повний текст.
+# Схвалити можна лише те, що показано: якщо база відтоді змінилася, запит скасовується (stale).
+
+GUARD_FIELDS = ("type", "path", "server", "ref", "user", "v8path",
+                "copy", "access", "confirm", "config_access", "extensions")
+IDENTITY_FIELDS = ("type", "path", "server", "ref", "user", "v8path")
+STALE_TEXT = "налаштування бази змінилися після створення запиту"
+
+
 def requests_path(cfg: dict, path: Path) -> Path:
-    return data_dir(cfg, path) / "requests.json"
+    """Поруч із налаштуваннями, а не в %APPDATA%: інакше Міст усередині Claude Desktop (Microsoft Store)
+    і Пульт з ярлика бачили б різні файли."""
+    if cfg.get("data_dir") or path.name == "config.json":
+        return data_dir(cfg, path) / "requests.json"
+    return path.with_name(f"{path.stem}.requests.json")
 
 
 def load_requests(cfg: dict, path: Path) -> list[dict]:
-    return read_json(requests_path(cfg, path), []) or []
+    p = requests_path(cfg, path)
+    if not p.exists():
+        p = data_dir(cfg, path) / "requests.json"  # до 0.4.2
+    return read_json(p, []) or []
 
 
-def add_request(cfg: dict, path: Path, base: str, changes: dict, why: list[str], source: str = "chat") -> dict:
-    reqs = [r for r in load_requests(cfg, path) if not (r["base"] == base and r["status"] == "pending")]
-    req = {"id": uuid.uuid4().hex[:8], "ts": dt.datetime.now().isoformat(timespec="seconds"), "base": base,
-           "changes": changes, "why": why, "source": source, "status": "pending"}
+def _save_requests(cfg: dict, path: Path, reqs: list[dict]) -> None:
+    pending = [r for r in reqs if r["status"] == "pending"]
+    done = [r for r in reqs if r["status"] != "pending"]
+    keep = {id(r) for r in pending + done[-200:]}
+    write_json(requests_path(cfg, path), [r for r in reqs if id(r) in keep])
+
+
+def _now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def snapshot(cfg: dict, reg: dict, bid: str) -> dict:
+    """Що за база й які права — без пароля. Порожньо, якщо бази в асистенті немає."""
+    if bid not in cfg["bases"]:
+        return {}
+    v = base_view(cfg, reg, bid)
+    return {k: v.get(k) for k in GUARD_FIELDS}
+
+
+def _planned(cfg: dict, reg: dict, bid: str, changes: dict) -> dict:
+    """Яким стане знімок після схвалення (з усіма побічними наслідками apply)."""
+    c, r = json.loads(json.dumps(cfg)), json.loads(json.dumps(reg))
+    apply(c, r, bid, changes)
+    return snapshot(c, r, bid)
+
+
+def raised_rights(before: dict, after: dict) -> list[str]:
+    """Поля, де схвалення розширює права або змінює саму базу."""
+    res = [k for k in IDENTITY_FIELDS if before.get("copy") and before.get(k) != after.get(k)]
+    if after.get("copy") and not before.get("copy"):
+        res.append("copy")
+    for k, seq in (("access", ACCESS), ("config_access", CONFIG_ACCESS)):
+        if _rank(seq, after.get(k)) > _rank(seq, before.get(k)):
+            res.append(k)
+    if after.get("confirm") == "none" and before.get("confirm") != "none":
+        res.append("confirm")
+    if after.get("extensions") and not before.get("extensions"):
+        res.append("extensions")
+    return res
+
+
+def _close(req: dict, status: str, reason: str = "") -> None:
+    req.update(status=status, resolved=_now())
+    if reason:
+        req["reason"] = reason
+
+
+def stale_reason(cfg: dict, reg: dict, req: dict) -> str:
+    if "before" not in req:
+        return "запит створила попередня версія асистента"
+    if req.get("expires") and _now() > req["expires"]:
+        return "минув час на рішення"
+    return STALE_TEXT if snapshot(cfg, reg, req["base"]) != req["before"] else ""
+
+
+def refresh_requests(cfg: dict, path: Path, reg: dict) -> list[dict]:
+    """Скасувати запити, які вже не відповідають налаштуванням. Викликати всередині locked()."""
+    reqs = load_requests(cfg, path)
+    changed = False
+    for r in reqs:
+        if r["status"] in ("pending", "approved") and (r["status"] == "pending" or r.get("kind") == "code"):
+            why = stale_reason(cfg, reg, r)
+            if why:
+                _close(r, "stale", why)
+                changed = True
+    if changed:
+        _save_requests(cfg, path, reqs)
+    return reqs
+
+
+def add_request(cfg: dict, path: Path, reg: dict, base: str, changes: dict, why: list[str], source: str = "chat") -> dict:
+    """Запит на зміну прав. Попередній чинний запит цієї бази не губиться: його зміни входять у новий.
+    Викликати всередині locked(), після збереження безпечних змін."""
+    reqs = refresh_requests(cfg, path, reg)
+    rid = uuid.uuid4().hex[:8]
+    for r in reqs:
+        if r["base"] == base and r["status"] == "pending" and r.get("kind") != "code":
+            changes = {**r["changes"], **changes}
+            why = list(dict.fromkeys([*r["why"], *why]))
+            _close(r, "merged", f"увійшов у новий запит {rid}")
+    _, risky, texts = classify(cfg, reg, base, changes)  # причини — саме для підсумкових змін
+    before, after = snapshot(cfg, reg, base), _planned(cfg, reg, base, changes)
+    req = {"id": rid, "kind": "settings", "ts": _now(), "base": base, "changes": changes, "why": texts if risky else why,
+           "source": source, "status": "pending", "before": before, "after": after, "raised": raised_rights(before, after),
+           "new_servers": [s for s in [changes.get("server")] if s and str(s).lower() not in [x.lower() for x in cfg["servers"]]]}
     reqs.append(req)
-    write_json(requests_path(cfg, path), reqs[-200:])
+    _save_requests(cfg, path, reqs)
     return req
 
 
+def code_hash(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def add_code_request(cfg: dict, path: Path, reg: dict, base: str, change_id: str, code: str,
+                     preview: dict, expires: str) -> dict:
+    """Запит на одноразове застосування коду (confirm = each). Викликати всередині locked()."""
+    reqs = refresh_requests(cfg, path, reg)
+    # один запит на один пробний запуск: після відхилення чи скасування попросити знову можна лише з новим preview_code
+    old = next((r for r in reqs if r.get("change_id") == change_id), None)
+    if old:
+        return old
+    req = {"id": uuid.uuid4().hex[:8], "kind": "code", "ts": _now(), "base": base, "change_id": change_id,
+           "changes": {}, "why": ["змінити дані в базі"], "source": "chat", "status": "pending", "expires": expires,
+           "code": code, "code_sha256": code_hash(code), "preview": preview,
+           "before": snapshot(cfg, reg, base)}
+    reqs.append(req)
+    _save_requests(cfg, path, reqs)
+    return req
+
+
+def code_request_state(req_id: str) -> tuple[str, str]:
+    with locked():
+        cfg, path = load()
+        req = next((r for r in refresh_requests(cfg, path, load_registry(cfg, path)) if r["id"] == req_id), None)
+        return (req["status"], req.get("reason", "")) if req else ("missing", "")
+
+
+def consume_code_request(req_id: str, base: str, change_id: str, code: str) -> None:
+    """Одноразово використати схвалення: лише для цієї бази, цього запуску й цього тексту коду."""
+    with locked():
+        cfg, path = load()
+        reqs = refresh_requests(cfg, path, load_registry(cfg, path))
+        req = next((r for r in reqs if r["id"] == req_id), None)
+        if (not req or req.get("kind") != "code" or req["status"] != "approved" or req["base"] != base
+                or req["change_id"] != change_id or req["code_sha256"] != code_hash(code)
+                or code_hash(req["code"]) != req["code_sha256"]):
+            raise ConfigError("немає чинного схвалення саме цієї зміни" + (f" ({req['reason']})" if req and req.get("reason") else ""))
+        req.update(status="used", used=_now())
+        _save_requests(cfg, path, reqs)
+
+
 def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> dict:
-    """Викликає лише Пульт (дія людини). extra — те, що людина ввела сама (пароль, правки полів)."""
-    cfg, path = load()
-    reqs = load_requests(cfg, path)
-    req = next((r for r in reqs if r["id"] == req_id and r["status"] == "pending"), None)
-    if not req:
-        raise ConfigError("запит не знайдено або вже оброблено")
-    if approve:
+    """Викликає лише Пульт (дія людини). extra — те, що людина ввела сама (пароль, користувач)."""
+    with locked():
+        cfg, path = load()
         reg = load_registry(cfg, path)
-        ch = {**req["changes"], **(extra or {})}
-        apply(cfg, reg, req["base"], ch)
-        save_registry(cfg, path, reg)
-        save(cfg, path)
-    req["status"] = "approved" if approve else "rejected"
-    req["resolved"] = dt.datetime.now().isoformat(timespec="seconds")
-    write_json(requests_path(cfg, path), reqs)
-    append_journal({"tool": "panel_request", "base": req["base"], "request": req_id, "approved": approve,
-                    "changes": {k: v for k, v in req["changes"].items() if k != "password"}})
+        reqs = refresh_requests(cfg, path, reg)
+        req = next((r for r in reqs if r["id"] == req_id), None)
+        if not req or req["status"] != "pending":
+            why = f": {req['reason']}" if req and req.get("reason") else ""
+            raise ConfigError(f"запит уже не чинний{why}. Нічого не змінено — перевірте список запитів")
+        if approve and req.get("kind") == "code" and code_hash(req["code"]) != req["code_sha256"]:
+            _close(req, "stale", "код у запиті змінено")
+            _save_requests(cfg, path, reqs)
+            raise ConfigError("код у запиті змінено — нічого не застосовано")
+        if approve and req.get("kind") != "code":
+            apply(cfg, reg, req["base"], {**req["changes"], **(extra or {})})
+            save_registry(cfg, path, reg)
+            save(cfg, path)
+            req["after"] = snapshot(cfg, reg, req["base"])  # що стало насправді — для історії
+        _close(req, "approved" if approve else "rejected")
+        _save_requests(cfg, path, reqs)
+        refresh_requests(cfg, path, reg)
+    append_journal({"tool": "panel_request", "base": req["base"], "request": req_id, "kind": req.get("kind", "settings"),
+                    "approved": approve, "changes": {k: v for k, v in req["changes"].items() if k != "password"},
+                    **({"change_id": req["change_id"], "code_sha256": req["code_sha256"]} if req.get("kind") == "code" else {})})
     return req
 
 

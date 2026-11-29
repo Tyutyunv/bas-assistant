@@ -18,7 +18,9 @@ import datetime as dt
 import json
 import os
 import re
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from mcp.server.fastmcp import FastMCP
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bas_config as bc  # noqa: E402
+import bas_guard as guard  # noqa: E402
 
 APP_DIR = bc.APP_DIR
 CONFIG_PATH = bc.config_path()
@@ -67,6 +70,8 @@ def allowed_base(base: str, need: str = "read") -> tuple[dict, dict]:
     if not prof or prof.get("copy") is not True:
         raise BridgeError(f"база '{base}' не позначена в конфігу як копія — доступ заборонено")
     access = prof.get("access", "read")
+    if access not in ACCESS_LEVELS:
+        raise BridgeError(f"для бази '{base}' у налаштуваннях невідомий рівень доступу '{access}' — доступ заборонено")
     if ACCESS_LEVELS.index(access) < ACCESS_LEVELS.index(need):
         raise BridgeError(f"для бази '{base}' дозволено лише '{access}'; щоб змінювати дані, "
                           f"власник має вказати \"access\": \"{need}\" у конфігу BAS Асистента")
@@ -100,6 +105,9 @@ def _com_init() -> None:
 _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, initializer=_com_init)
 _connections: dict[str, Any] = {}
 _keepalive: dict[str, tuple] = {}
+_conn_fp: dict[str, str] = {}       # відбиток реквізитів, з якими відкрито зʼєднання
+_last_used: dict[str, float] = {}
+IDLE_SECONDS = 20 * 60              # без звернень — відключаємось (звільняємо сеанс і ліцензію)
 
 
 def _q(s: str) -> str:
@@ -144,15 +152,70 @@ def _connect(db: dict):
     return c
 
 
+def _fingerprint(db: dict) -> str:
+    """Відбиток підключення. Лише в памʼяті: пароль входить у хеш, але нікуди не записується."""
+    import hashlib
+    keys = ("type", "path", "server", "ref", "user", "password", "v8path")
+    return hashlib.sha256(json.dumps([str(db.get(k) or "") for k in keys]).encode("utf-8")).hexdigest()
+
+
 def _ctx(base: str, db: dict):
+    """Зʼєднання саме з тією базою, що зараз у налаштуваннях: якщо реквізити змінилися — підключаємось заново."""
+    fp = _fingerprint(db)
+    if base in _connections and _conn_fp.get(base) != fp:
+        _disconnect(base)
+        audit({"tool": "auto_disconnect", "base": base, "reason": "змінилися реквізити підключення"})
     if base not in _connections:
         _connections[base] = _connect(db)
+        _conn_fp[base] = fp
+    _last_used[base] = time.monotonic()
     return _connections[base]
 
 
+def _sweep() -> list[str]:
+    """Закрити зайві зʼєднання (в COM-потоці): довго без звернень, базу прибрано або змінено реквізити."""
+    closed = []
+    for base in list(_connections):
+        reason = ""
+        if time.monotonic() - _last_used.get(base, 0) > IDLE_SECONDS:
+            reason = "немає звернень"
+        else:
+            try:
+                _, db = allowed_base(base)
+                if _fingerprint(db) != _conn_fp.get(base):
+                    reason = "змінилися реквізити підключення"
+            except BridgeError:
+                reason = "доступ до бази закрито"
+            except (OSError, ValueError):
+                continue  # налаштування саме записуються — перевіримо наступного разу
+        if reason:
+            _disconnect(base)
+            closed.append(base)
+            audit({"tool": "auto_disconnect", "base": base, "reason": reason})
+    return closed
+
+
+def _start_sweeper() -> None:
+    def loop():
+        while True:
+            time.sleep(60)
+            try:
+                _executor.submit(_sweep).result()
+            except RuntimeError:  # Міст завершується
+                return
+            except Exception:  # noqa: BLE001
+                pass
+    threading.Thread(target=loop, daemon=True, name="bas-sweeper").start()
+
+
 async def _run(fn, *args):
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_executor, fn, *args)
+    def call():
+        try:
+            return fn(*args)
+        finally:
+            if args and isinstance(args[0], str) and args[0] in _connections:
+                _last_used[args[0]] = time.monotonic()  # довгий запит — теж звернення
+    return await asyncio.get_running_loop().run_in_executor(_executor, call)
 
 
 # ───────────────────────────── перетворення значень ─────────────────────────────
@@ -302,38 +365,9 @@ PENDING_TTL = 15 * 60
 _pending: dict[str, dict] = {}
 _executors: dict[str, Any] = {}
 
-# Дії поза транзакцією (не відкочуються пробним запуском) і способи обійти перевірку.
-FORBIDDEN = [
-    "ЗапуститьПриложение", "RunApp", "НачатьЗапускПриложения", "КомандаСистемы", "System",
-    "COMОбъект", "COMObject", "ПодключитьВнешнююКомпоненту", "AttachAddIn", "УстановитьВнешнююКомпоненту",
-    "HTTPСоединение", "HTTPConnection", "FTPСоединение", "FTPConnection", "ИнтернетПочта", "InternetMail",
-    "WSПрокси", "WSProxy", "WSОпределения", "WSDefinitions",
-    "УдалитьФайлы", "DeleteFiles", "КопироватьФайл", "FileCopy", "ПереместитьФайл", "MoveFile",
-    "СоздатьКаталог", "CreateDirectory", "ЗаписьТекста", "TextWriter", "ЗаписьXML", "XMLWriter",
-    "ЗаписьJSON", "JSONWriter", "ЗаписьДанных", "DataWriter", "ЗаписьZipФайла", "ZipFileWriter",
-    "УстановитьМонопольныйРежим", "SetExclusiveMode", "ЗавершитьРаботуСистемы", "Exit",
-    "УстановитьПривилегированныйРежим", "SetPrivilegedMode", "ПользователиИнформационнойБазы", "InfoBaseUsers",
-    "Выполнить", "Execute", "Вычислить", "Eval", "ВнешниеОбработки", "ExternalDataProcessors",
-    "ВнешниеОтчеты", "ExternalReports", "ПолучитьCOMОбъект", "GetCOMObject",
-]
-# (?<!\.) — методи обʼєктів з тими самими іменами дозволені: Запрос.Выполнить(), Объект.Записать() тощо.
-_FORBIDDEN_RE = re.compile(r"(?<![\wА-Яа-яЁёІіЇїЄєҐґ.])(" + "|".join(map(re.escape, FORBIDDEN)) + r")(?![\wА-Яа-яЁёІіЇїЄєҐґ])",
-                           re.IGNORECASE)
-
-
-def _strip_code(code: str) -> str:
-    code = re.sub(r'"(?:[^"\n]|"")*"', '""', code)           # рядкові літерали (1С: подвоєні лапки)
-    code = re.sub(r"//[^\n]*", "", code)                      # коментарі
-    return re.sub(r"^\s*\|[^\n]*", "", code, flags=re.MULTILINE)  # продовження багаторядкових рядків
-
-
-def check_code(code: str) -> list[str]:
-    return sorted({m.group(1) for m in _FORBIDDEN_RE.finditer(_strip_code(code))})
-
-
 def _exec_epf(base: str, db: dict):
+    c = _ctx(base, db)  # завжди: тут перевіряється, що зʼєднання відповідає налаштуванням
     if base not in _executors:
-        c = _ctx(base, db)
         if not EXEC_EPF.exists():
             raise BridgeError(f"немає {EXEC_EPF} — зберіть обробку epf/src/BASAssistantExec.xml")
         errors = []
@@ -362,13 +396,53 @@ def _exec_epf(base: str, db: dict):
 
 def _exec(base: str, db: dict, code: str, dry: bool) -> dict:
     ans = _exec_epf(base, db).ВыполнитьКод(code, dry)
-    return {"success": bool(ans.Успех), "dry_run": bool(ans.Пробно), "result": str(ans.Результат or ""),
-            "error": str(ans.Ошибка or ""), "messages": str(ans.Сообщения or "")}
+    res = {"success": bool(ans.Успех), "dry_run": bool(ans.Пробно), "result": str(ans.Результат or ""),
+           "error": str(ans.Ошибка or ""), "messages": str(ans.Сообщения or ""), "safe_mode": bool(ans.БезопасныйРежим)}
+    warnings = []
+    if ans.ТранзакцияНарушена:
+        res["data_may_have_changed"] = True
+        warnings.append("УВАГА: транзакцію завершено зсередини, дані могли змінитися навіть під час пробного запуску. "
+                        "Негайно повідомте користувача й перевірте дані.")
+    if not res["safe_mode"]:
+        warnings.append("Безпечний режим платформи не ввімкнувся (так буває із серверними базами): файли, COM і мережу "
+                        "обмежує лише перевірка коду. Повідомте про це користувача.")
+    if "безпечн" in res["error"].lower() or "безопасн" in res["error"].lower():
+        warnings.append("Дію заборонив безпечний режим. Якщо її виконує код самої конфігурації, "
+                        "таку зміну треба робити вручну в 1С.")
+    if warnings:
+        res["warning"] = " ".join(warnings)
+    return res
 
 
-def _change_id(base: str, code: str) -> str:
-    import hashlib
-    return hashlib.sha256(f"{base}\n{code}".encode("utf-8")).hexdigest()[:12]
+def _pending_change(base: str, change_id: str, db: dict) -> dict:
+    p = _pending.get(change_id)
+    if not p or p["base"] != base:
+        raise BridgeError("немає успішного пробного запуску з таким change_id для цієї бази — спершу preview_code")
+    if time.time() > p["expires"]:
+        _pending.pop(change_id, None)
+        raise BridgeError("пробний запуск застарів (понад 15 хв) — повторіть preview_code")
+    if p["fp"] != _fingerprint(db):
+        _pending.pop(change_id, None)
+        raise BridgeError("після пробного запуску змінилися реквізити підключення до бази — нічого не застосовано. "
+                          "Повторіть preview_code")
+    return p
+
+
+def _apply_exec(base: str, p: dict) -> dict:
+    """У COM-потоці, безпосередньо перед записом: база й права ті самі, що під час пробного запуску."""
+    _, db = allowed_base(base, "data")
+    if _fingerprint(db) != p["fp"]:
+        raise BridgeError("змінилися реквізити підключення до бази — нічого не застосовано. Повторіть preview_code")
+    return _exec(base, db, p["code"], False)
+
+
+def _ask_code_approval(base: str, change_id: str, p: dict) -> tuple[str, bool]:
+    with bc.locked():
+        cfg, path, reg = _settings_ctx()
+        known = {r["id"] for r in bc.load_requests(cfg, path)}
+        expires = dt.datetime.fromtimestamp(p["expires"]).isoformat(timespec="seconds")
+        req = bc.add_code_request(cfg, path, reg, base, change_id, p["code"], p["preview"], expires)
+        return req["id"], req["id"] not in known
 
 
 # ───────────────────────────── інструменти MCP ─────────────────────────────
@@ -460,28 +534,42 @@ async def run_query(base: str, text: str, params: dict | None = None, limit: int
 @mcp.tool()
 async def preview_code(base: str, code: str) -> dict:
     """ПРОБНИЙ запуск коду 1С, що змінює дані (лише для баз з access = "data").
-    Код виконується на сервері в транзакції, яка завжди відкочується: дані НЕ змінюються,
-    але видно результат (змінна `Результат`), помилки й повідомлення (`Сообщить`).
-    Повертає change_id і confirm бази. confirm = "each" (за замовчуванням): показати користувачу код
-    і результат, отримати згоду, потім apply_code. confirm = "none" (власник дозволив заздалегідь):
-    якщо пробний запуск робить саме те, що треба, — одразу apply_code і коротко повідомити про зміну.
-    Заборонено: файли, COM, мережа, запуск програм, привілейований режим, Выполнить/Вычислить."""
+    Код виконується в транзакції, яку Міст потім відкочує, і в безпечному режимі платформи. Видно результат
+    (змінна `Результат`), помилки й повідомлення (`Сообщить`). Це НЕ абсолютна гарантія: код самої конфігурації,
+    який викликає ваш код, може керувати транзакціями. Якщо у відповіді є data_may_have_changed або warning —
+    одразу повідомте користувача. Нічого ризикованого «на пробу» не запускайте.
+    Повертає change_id і confirm бази. confirm = "each" (за замовчуванням): викличте apply_code — зміну
+    схвалить людина в Пульті. confirm = "none" (власник дозволив заздалегідь): якщо пробний запуск робить саме те,
+    що треба, — одразу apply_code і коротко повідомити про зміну.
+    Заборонено: керування транзакціями, файли, COM, мережа, запуск програм, фонові завдання, безпечний і
+    привілейований режими, Выполнить/Вычислить, Новый("Тип"). Транзакцію відкриває й завершує Міст."""
     try:
         _, db = allowed_base(base, "data")
-        bad = check_code(code)
+        try:
+            code = guard.normalize_code(code)
+        except ValueError as e:
+            raise BridgeError(str(e)) from None
+        bad = guard.check_code(code)
         if bad:
-            raise BridgeError("код містить заборонені дії (поза транзакцією або обхід перевірки): " + ", ".join(bad))
+            raise BridgeError(guard.explain(bad))
         res = await _run(_exec, base, db, code, True)
-        cid = _change_id(base, code)
+        cid = ""
         if res["success"]:
-            _pending[cid] = {"base": base, "code": code, "ts": time.time()}
+            now = time.time()
+            for k in [k for k, v in _pending.items() if now > v["expires"]]:
+                _pending.pop(k, None)
+            cid = uuid.uuid4().hex[:12]  # новий для кожного запуску: старе схвалення не підійде
+            _pending[cid] = {"base": base, "code": code, "expires": now + PENDING_TTL, "fp": _fingerprint(db),
+                             "preview": {"result": res["result"][:4000], "messages": res["messages"][:4000],
+                                         "safe_mode": res["safe_mode"]}}
             res["change_id"] = cid
             res["confirm"] = db.get("confirm", "each")
             res["next"] = ("apply_code(base, change_id) — підтвердження користувача не потрібне (confirm=none)"
                            if res["confirm"] == "none" else
-                           "Покажіть користувачу код і результат; після його згоди — apply_code(base, change_id).")
-        audit({"tool": "preview_code", "base": base, "change_id": cid, "code": code,
-               "success": res["success"], "error": res["error"]})
+                           "Коротко поясніть користувачу зміну й викличте apply_code(base, change_id): "
+                           "Міст покаже код у Пульті й дочекається рішення людини.")
+        audit({"tool": "preview_code", "base": base, "change_id": cid, "code": code, "success": res["success"],
+               "error": res["error"], "warning": res.get("warning", "")})
         return res
     except Exception as e:  # noqa: BLE001
         audit({"tool": "preview_code", "base": base, "code": code, "error": str(e)})
@@ -489,22 +577,45 @@ async def preview_code(base: str, code: str) -> dict:
 
 
 @mcp.tool()
-async def apply_code(base: str, change_id: str) -> dict:
-    """ЗАСТОСУВАТИ зміну даних, яку перед тим перевірено preview_code (той самий код, не старіше 15 хв).
-    Для баз з confirm = "each" — лише після явної згоди користувача на цю зміну; з confirm = "none" — одразу.
-    Код береться зі збереженого пробного запуску — підмінити його неможливо."""
+async def apply_code(base: str, change_id: str, wait: int = 100) -> dict:
+    """ЗАСТОСУВАТИ зміну даних, яку перед тим перевірено preview_code (той самий код, не старіше 15 хв, один раз).
+    confirm = "each": Міст показує код у Пульті («Запити асистента») і чекає рішення людини до wait секунд.
+    Згода в чаті його не замінює. Якщо у відповіді needs_approval — попросіть користувача схвалити зміну в Пульті
+    й викличте apply_code ще раз з тим самим change_id. confirm = "none" — застосовується одразу."""
     try:
         _, db = allowed_base(base, "data")
-        p = _pending.get(change_id)
-        if not p or p["base"] != base:
-            raise BridgeError("немає успішного пробного запуску з таким change_id для цієї бази — спершу preview_code")
-        if time.time() - p["ts"] > PENDING_TTL:
-            _pending.pop(change_id, None)
-            raise BridgeError("пробний запуск застарів (понад 15 хв) — повторіть preview_code")
-        res = await _run(_exec, base, db, p["code"], False)
-        _pending.pop(change_id, None)
-        audit({"tool": "apply_code", "base": base, "change_id": change_id, "code": p["code"],
-               "success": res["success"], "error": res["error"], "result": res["result"][:2000]})
+        p = _pending_change(base, change_id, db)
+        rid = ""
+        if db.get("confirm", "each") != "none":
+            rid, created = await asyncio.to_thread(_ask_code_approval, base, change_id, p)
+            if created:
+                _open_panel("requests")
+            end = time.monotonic() + max(0, min(int(wait), 600))
+            state, reason = await asyncio.to_thread(bc.code_request_state, rid)
+            while state == "pending" and time.monotonic() < end:
+                await asyncio.sleep(1)
+                state, reason = await asyncio.to_thread(bc.code_request_state, rid)
+            if state == "pending":
+                audit({"tool": "apply_code", "base": base, "change_id": change_id, "request": rid, "waiting": True})
+                return {"needs_approval": True, "request": rid, "change_id": change_id,
+                        "message": "Зміну ще не застосовано: чекаємо рішення людини в Пульті → «Запити асистента». "
+                                   "Після схвалення викличте apply_code ще раз з тим самим change_id."}
+            if state != "approved":
+                _pending.pop(change_id, None)
+                raise BridgeError("людина відхилила зміну в Пульті" if state == "rejected" else
+                                  "запит на зміну вже не чинний" + (f": {reason}" if reason else "")
+                                  + ". Нічого не застосовано — за потреби повторіть preview_code")
+            # за час очікування налаштування могли змінитися
+            _, db = allowed_base(base, "data")
+            p = _pending_change(base, change_id, db)
+        if _pending.pop(change_id, None) is not p:
+            raise BridgeError("цю зміну вже застосовано")
+        if rid:
+            await asyncio.to_thread(bc.consume_code_request, rid, base, change_id, p["code"])
+        res = await _run(_apply_exec, base, p)
+        audit({"tool": "apply_code", "base": base, "change_id": change_id, "request": rid, "code": p["code"],
+               "success": res["success"], "error": res["error"], "result": res["result"][:2000],
+               "warning": res.get("warning", "")})
         return res
     except Exception as e:  # noqa: BLE001
         audit({"tool": "apply_code", "base": base, "change_id": change_id, "error": str(e)})
@@ -574,6 +685,16 @@ def _settings_ctx():
 
 
 def _change(base: str, changes: dict, is_new: bool) -> dict:
+    with bc.locked():
+        res, safe, risky = _change_locked(base, changes, is_new)
+    if risky:
+        _open_panel("requests")
+    audit({"tool": "settings_add_base" if is_new else "settings_update_base", "base": base,
+           "applied": safe, "requested": risky, **({"cancelled": res["cancelled_requests"]} if res.get("cancelled_requests") else {})})
+    return res
+
+
+def _change_locked(base: str, changes: dict, is_new: bool) -> tuple[dict, dict, dict]:
     cfg, path, reg = _settings_ctx()
     exists = base in cfg["bases"]
     if is_new and exists:
@@ -583,12 +704,17 @@ def _change(base: str, changes: dict, is_new: bool) -> dict:
     bc.validate(changes, base if is_new else None)
     if is_new:
         changes = {**changes, "copy": True}  # нова база стає доступною лише після підтвердження людиною
+    waiting = {r["id"] for r in bc.refresh_requests(cfg, path, reg) if r["status"] == "pending" and r["base"] == base}
     safe, risky, why = bc.classify(cfg, reg, base, changes)
     if safe:
         bc.apply(cfg, reg, base, safe)
         bc.save_registry(cfg, path, reg)
         bc.save(cfg, path)
+    elif is_new:  # наприклад, база вже була в реєстрі підключень
+        bc.apply(cfg, reg, base, {})
+        bc.save(cfg, path)
     res = {"base": base, "applied": safe}
+    cancelled = [r["id"] for r in bc.refresh_requests(cfg, path, reg) if r["id"] in waiting and r["status"] == "stale"]
     if safe:  # YAML тест-ранера для бази — лише якщо база вже може його мати (копія, load, робоча папка)
         try:
             import bas_testrunner as tr
@@ -596,16 +722,20 @@ def _change(base: str, changes: dict, is_new: bool) -> dict:
             res["testrunner_config"] = tr.write_config(cfg, path, reg, base)
         except Exception:  # noqa: BLE001
             pass
+    if cancelled:
+        res["cancelled_requests"] = cancelled
+        res["warning"] = ("Попередні запити цієї бази скасовано, бо змінилося те, що людина мала схвалити. "
+                          "Якщо права ще потрібні, запитайте їх знову" +
+                          ("" if cfg["bases"][base].get("copy") or "copy" in risky else
+                           " (підтвердження копії: settings_update_base(base, {\"copy\": true}))") + ".")
     if risky:
-        req = bc.add_request(cfg, path, base, risky, why)
-        res.update({"needs_approval": risky, "request": req["id"],
+        req = bc.add_request(cfg, path, reg, base, risky, why)
+        res.update({"needs_approval": req["changes"], "request": req["id"],
                     "message": "Ці зміни розширюють права, тому їх підтверджує людина в Пульті"
                                + (" (там же вводиться пароль до бази)" if is_new else "")
-                               + ". Пульт відкрито — попросіть користувача натиснути «Дозволити»."})
-        _open_panel("requests")
-    audit({"tool": "settings_add_base" if is_new else "settings_update_base", "base": base,
-           "applied": safe, "requested": risky})
-    return res
+                               + ". Пульт відкрито — попросіть користувача перевірити шлях до бази й права та натиснути "
+                                 "«Дозволити». До рішення не змінюйте цю базу: запит буде скасовано."})
+    return res, safe, risky
 
 
 def _open_panel(page: str = "") -> bool:
@@ -666,10 +796,12 @@ async def settings_update_base(base: str, fields: dict) -> dict:
 async def settings_remove_base(base: str) -> dict:
     """Прибрати базу з асистента (доступ припиняється одразу; запис у реєстрі підключень лишається)."""
     try:
-        cfg, path, _ = _settings_ctx()
-        ok = bc.remove(cfg, base)
-        if ok:
-            bc.save(cfg, path)
+        with bc.locked():
+            cfg, path, reg = _settings_ctx()
+            ok = bc.remove(cfg, base)
+            if ok:
+                bc.save(cfg, path)
+            bc.refresh_requests(cfg, path, reg)
         await _run(_disconnect, base)
         audit({"tool": "settings_remove_base", "base": base, "removed": ok})
         return {"base": base, "removed": ok}
@@ -708,6 +840,8 @@ def _disconnect(base: str) -> bool:
     _executors.pop(base, None)
     _connections.pop(base, None)
     _keepalive.pop(base, None)
+    _conn_fp.pop(base, None)
+    _last_used.pop(base, None)
     import gc
     gc.collect()
     return was
@@ -752,9 +886,10 @@ def _forms_kind(base: str, db: dict, v: dict) -> str:
         c = _ctx(base, db)
         mode = c.String(c.Метаданные.ОсновнойРежимЗапуска).lower()
         kind = "звичайні" if ("обычн" in mode or "ordinary" in mode or "звичайн" in mode) else "керовані"
-        cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
-        cfg["bases"][base].setdefault("info", {})["forms"] = kind
-        bc.save(cfg, path)
+        with bc.locked():
+            cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+            cfg["bases"][base].setdefault("info", {})["forms"] = kind
+            bc.save(cfg, path)
     except Exception:  # noqa: BLE001
         kind = ""
     return kind
@@ -805,10 +940,13 @@ def _read_log(log: Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _stamp() -> str:
+    return f"{dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:12]}"  # унікально й для запусків в одну секунду
+
+
 def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, extra: dict) -> dict:
     import subprocess
-    import threading
-    jid = f"{kind}-{base}-{dt.datetime.now():%Y%m%d-%H%M%S}"
+    jid = f"{kind}-{base}-{_stamp()}"
     log = logs / f"{jid}.log"
     job = {"job": jid, "base": base, "kind": kind, "state": "running",
            "started": dt.datetime.now().isoformat(timespec="seconds"), "log_file": str(log), **extra}
@@ -846,13 +984,15 @@ async def _designer_wait(job: dict, wait: int) -> dict:
 
 @mcp.tool()
 async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", extension: str = "",
-                        objects: list[str] | None = None, wait: int = 110) -> dict:
+                        objects: list[str] | None = None, overwrite_local: bool = False, wait: int = 110) -> dict:
     """Вивантажити конфігурацію бази в XML (Конфігуратор /DumpConfigToFiles). Пароль бази Міст підставляє сам —
     НЕ просіть його в користувача. Потрібен рівень config_access ≥ read.
     target_dir — за замовчуванням <project_dir>\\src\\cf (для розширення — <project_dir>\\src\\cfe\\<імʼя>).
     mode: auto (лише зміни, якщо вивантаження вже є; інакше повне) | full | changes.
     extension — імʼя розширення (список — designer_extensions). objects — вивантажити лише ці обʼєкти
     (напр. ["Документ.РеализацияТоваровУслуг", "ОбщийМодуль.ОбщегоНазначения"]) — швидко для великих конфігурацій.
+    Якщо в каталозі є незакомічені правки, вивантаження зупиниться, щоб їх не стерти: закомітьте їх у git.
+    overwrite_local=true — стерти їх; лише якщо користувач прямо про це попросив.
     wait — скільки секунд чекати результату (далі — designer_status)."""
     try:
         v, db, logs = _designer_ctx(base, "read")
@@ -861,9 +1001,13 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
         out.mkdir(parents=True, exist_ok=True)
         if mode not in ("auto", "full", "changes"):
             raise BridgeError("mode: auto | full | changes")
+        if not overwrite_local:
+            problem = await asyncio.to_thread(guard.local_changes_error, out)
+            if problem:
+                raise BridgeError(problem)
         ops = ["/DumpConfigToFiles", str(out), "-Format", "Hierarchical"]
         if objects:
-            listfile = logs / f"dump-list-{base}-{dt.datetime.now():%Y%m%d-%H%M%S}.txt"
+            listfile = logs / f"dump-list-{base}-{_stamp()}.txt"
             listfile.write_text("\n".join(o.strip() for o in objects if o.strip()), encoding="utf-8-sig")
             ops += ["-listFile", str(listfile)]
             kind = "partial"
@@ -873,7 +1017,8 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
             kind = "changes" if incremental else "full"
         if ext:
             ops += ["-Extension", ext]
-        job = _designer_start(base, "dump", db, ops, logs, {"dir": str(out), "mode": kind, "extension": ext})
+        job = _designer_start(base, "dump", db, ops, logs, {"dir": str(out), "mode": kind, "extension": ext,
+                                                            "overwrite_local": overwrite_local})
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -938,7 +1083,7 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
                 raise BridgeError(f"файлів немає у {src}: {missing[:10]}")
             if not lst:
                 raise BridgeError("нічого завантажувати (службові файли підтримки частково не завантажуються)")
-            listfile = logs / f"load-list-{base}-{dt.datetime.now():%Y%m%d-%H%M%S}.txt"
+            listfile = logs / f"load-list-{base}-{_stamp()}.txt"
             listfile.write_text("\n".join(str(src / f) for f in lst), encoding="utf-8-sig")
             ops += ["-listFile", str(listfile), "-partial", "-updateConfigDumpInfo"]
             extra["files"] = lst
@@ -993,14 +1138,15 @@ async def testrunner_setup(base: str, activate: bool = True, config_dir: str = "
     сесію агента, щоб тест-ранер стартував з новою базою. config_dir — каталог YAML (запамʼятовується)."""
     try:
         import bas_testrunner as tr
-        cfg, path, reg = _settings_ctx()
-        tr.check(cfg, reg, base)
-        if config_dir:
-            cfg.setdefault("testrunner", {})["config_dir"] = config_dir
-        if activate:
-            cfg.setdefault("testrunner", {})["active"] = base
-        if config_dir or activate:
-            bc.save(cfg, path)
+        with bc.locked():
+            cfg, path, reg = _settings_ctx()
+            tr.check(cfg, reg, base)
+            if config_dir:
+                cfg.setdefault("testrunner", {})["config_dir"] = config_dir
+            if activate:
+                cfg.setdefault("testrunner", {})["active"] = base
+            if config_dir or activate:
+                bc.save(cfg, path)
         res = {"base": base, "config": tr.write_config(cfg, path, reg, base)}
         res["mcp_json"] = tr.wire(cfg, path, reg, _python())
         res["testrunner"] = tr.status(cfg, path, reg)
@@ -1024,4 +1170,5 @@ def _testrunner_status() -> dict:
 
 
 if __name__ == "__main__":
+    _start_sweeper()
     mcp.run()

@@ -35,6 +35,11 @@
   th { background: #fafbfc; font-weight: 600; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
   tr:last-child td { border-bottom: none; }
   tr.click { cursor: pointer; } tr.click:hover td { background: #fafbfc; }
+  .reqbase { margin-top: 10px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 6px; }
+  .reqpath { font-family: Consolas, monospace; font-size: 15px; font-weight: 600; word-break: break-all; margin: 2px 0; }
+  .reqdiff { margin: 8px 0; } .reqdiff td, .reqdiff th { padding: 5px 10px; }
+  .reqdiff tr.same td { color: var(--muted); } .reqdiff tr.raised td { background: var(--err-soft); }
+  pre.reqcode { max-height: 420px; white-space: pre; }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; white-space: nowrap; }
   .pill.ok { background: var(--ok-soft); color: var(--ok); }
   .pill.warn { background: var(--warn-soft); color: var(--warn); }
@@ -126,8 +131,14 @@ const DEMO_BASE = { id: "demo-upp", name: "Демо УПП (копія)", type: 
 const demoApi = {
   start_page: async () => "bases",
   state: async () => ({ ok: true, config: "демо", data_dir: "демо", servers: ["127.0.0.1"], unlinked: [], pending: 1, version: "демо", bases: [DEMO_BASE] }),
-  requests: async () => ({ ok: true, requests: [{ id: "r1", ts: "2026-11-28T14:10:00", base: "demo-sql", status: "pending", is_new_base: true, source: "chat",
-    why: ["позначити базу як копію", "дозволити сервер «127.0.0.1»"], changes: { copy: true, name: "Демо SQL", type: "server", server: "127.0.0.1", ref: "DEMO_SQL" }, current: {} }] }),
+  requests: async () => ({ ok: true, requests: [
+    { id: "r2", kind: "code", ts: "2026-11-29T14:12:00", base: "demo-upp", status: "pending", why: ["змінити дані в базі"], changes: {}, expires: "2026-11-29T14:25:00", change_id: "a1b2c3d4e5f6",
+      before: { type: "file", path: "D:\\Бази\\Демо УПП", user: "Адмін" }, code: "Об = Справочники.Валюты.СоздатьЭлемент();\nОб.Наименование = \"TST\";\nОб.Записать();\nРезультат = Об.Код;",
+      preview: { result: "999", messages: "Створено: TST", safe_mode: true } },
+    { id: "r1", kind: "settings", ts: "2026-11-28T14:10:00", base: "demo-sql", status: "pending", why: ["позначити базу як копію", "дозволити сервер «127.0.0.1»"],
+      changes: { copy: true, server: "127.0.0.1" }, new_servers: ["127.0.0.1"], raised: ["copy"],
+      before: { type: "server", path: "", server: "", ref: "DEMO_SQL", user: "", v8path: "", copy: false, access: "read", confirm: "each", config_access: "read", extensions: false },
+      after: { type: "server", path: "", server: "127.0.0.1", ref: "DEMO_SQL", user: "", v8path: "", copy: true, access: "read", confirm: "each", config_access: "read", extensions: false } }] }),
   log: async () => ({ ok: true, files: [], events: [{ ts: "2026-11-28T13:57:00", tool: "run_query", base: "demo-upp", query: "ВЫБРАТЬ 1", rows: 1 }] }),
   health: async () => ({ checks: [{ st: "ok", name: "Демо", text: "Відкрийте Пульт, щоб побачити справжній стан" }] }),
   agents: async () => ({ ok: true, manual: "{ }", targets: [{ id: "cursor", app: "Cursor", installed: true, connected: false, current: false, file: "~/.cursor/mcp.json" }] }),
@@ -141,7 +152,7 @@ const kindLabel = { read: ["Читання", "grey"], preview: ["Пробно", 
 const toolText = { run_query: "Запит", describe_object: "Структура обʼєкта", list_metadata: "Список обʼєктів", base_info: "Відомості про базу",
   list_bases: "Список баз", preview_code: "Пробний запуск", apply_code: "Зміна даних", disconnect: "Відключення", project_info: "Налаштування бази",
   settings_add_base: "Додано базу з чату", settings_update_base: "Змінено налаштування з чату", settings_remove_base: "Прибрано базу з чату",
-  project_files: "Файли проєкту", panel_request: "Рішення за запитом", panel_save_base: "Збережено в Пульті", panel_remove_base: "Прибрано в Пульті",
+  auto_disconnect: "Автоматичне відключення", project_files: "Файли проєкту", panel_request: "Рішення за запитом", panel_save_base: "Збережено в Пульті", panel_remove_base: "Прибрано в Пульті",
   panel_launch: "Запуск 1С", panel_dump_config: "Вивантаження конфігурації", panel_agent_connect: "Підключено агента", panel_agent_disconnect: "Відключено агента",
   panel_settings: "Налаштування Пульта", panel_move_data_dir: "Перенесено каталог даних" };
 const fieldText = { copy: "це копія", access: "доступ до даних", confirm: "підтвердження змін", config_access: "робота з конфігурацією", extensions: "встановлення розширень",
@@ -399,33 +410,69 @@ async function finishWizard() {
 }
 
 // ═════ Запити асистента ═════
+// Картка показує все, що схвалює людина: саму базу, усі зміни «було → стане» або повний код.
+const fmtTime = ts => { const d = new Date(ts); return isNaN(d) ? "" : d.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" }); };
+const reqVal = (k, v) => k === "access" ? (accessLabel[v] || [v])[0] : k === "config_access" ? (cfgLabel[v] || v)
+  : k === "confirm" ? ({ each: "питати щоразу", none: "не питати" }[v] || v) : v === "" || v == null ? "—" : fmtVal(v);
+function reqIdentity(b) {
+  return `<div class="reqbase"><div class="muted">${b.type === "server" ? "Сервер і база" : "Каталог бази"}</div>
+    <div class="reqpath">${b.type === "server" ? `${esc(b.server || "—")} / ${esc(b.ref || "—")}` : esc(b.path || "не вказано")}</div>
+    <div class="muted">Користувач: ${esc(b.user || "—")}${b.v8path ? ` · платформа: ${esc(b.v8path)}` : ""}</div></div>`;
+}
+function reqChanges(q) {
+  if (!q.before || !q.after) return `<ul>${Object.entries(q.changes || {}).map(([k, v]) => `<li>${esc(fieldText[k] || k)}: <b>${esc(fmtVal(v))}</b></li>`).join("")}</ul>`;
+  const raised = new Set(q.raised || []);
+  const rows = Object.keys(q.after).map(k => {
+    const same = JSON.stringify(q.before[k]) === JSON.stringify(q.after[k]);
+    if (same && !["copy", "access", "confirm", "config_access", "extensions"].includes(k)) return "";
+    return `<tr class="${raised.has(k) ? "raised" : same ? "same" : ""}"><td>${esc(fieldText[k] || k)}</td><td>${esc(reqVal(k, q.before[k]))}</td>
+      <td>${same ? "без змін" : `<b>${esc(reqVal(k, q.after[k]))}</b>${raised.has(k) ? ' <span class="pill err">більше прав</span>' : ""}`}</td></tr>`;
+  }).join("");
+  const was = q.status === "approved" ? "Стало" : "Стане";
+  const servers = (q.new_servers || []).length ? `<div class="errbox">Буде дозволено новий сервер: <b>${esc(q.new_servers.join(", "))}</b> — на ньому мають бути лише копії.</div>` : "";
+  return `<div style="margin-top:8px">Агент просить: ${esc((q.why || []).join("; "))}</div>
+    <table class="reqdiff"><tr><th>Що</th><th>Було</th><th>${was}</th></tr>${rows}</table>${servers}`;
+}
+function reqCode(q) {
+  const p = q.preview || {};
+  return `<div style="margin-top:8px"><b>Код, який буде виконано</b> <span class="muted">(${String(q.code || "").split("\n").length} рядків)</span></div>
+    <pre class="reqcode">${esc(q.code || "")}</pre>
+    <div class="muted" style="margin-top:8px">Пробний запуск: ${p.result ? `результат <b>${esc(p.result)}</b>` : "без результату"}</div>
+    ${p.messages ? `<pre>${esc(p.messages)}</pre>` : ""}
+    ${p.safe_mode === false ? `<div class="errbox">Безпечний режим платформи не ввімкнувся: файли, COM і мережу обмежує лише перевірка коду. Будьте особливо уважні.</div>` : ""}`;
+}
 async function pageRequests() {
   const r = await api.requests();
   const reqs = r.requests || [], pend = reqs.filter(x => x.status === "pending");
   badge("reqBadge", pend.length);
   const card = q => {
-    const ch = Object.entries(q.changes || {}).map(([k, v]) => `<li><b>${esc(fieldText[k] || k)}</b>: ${q.current && k in q.current && q.current[k] !== "" ? `${esc(fmtVal(q.current[k]))} → ` : ""}<b>${esc(fmtVal(v))}</b></li>`).join("");
-    const needPwd = q.status === "pending" && q.is_new_base;
-    return `<div class="req ${q.status === "pending" ? "pending" : ""}">
-      <div style="display:flex;justify-content:space-between"><b>База «${esc(q.base)}»${q.is_new_base ? " — нова" : ""}</b>
-        <span class="pill ${q.status === "pending" ? "warn" : q.status === "approved" ? "ok" : "grey"}">${{ pending: "чекає рішення", approved: "дозволено", rejected: "відхилено" }[q.status]}</span></div>
-      <div class="muted">${fmtTs(q.ts)} · запит з чату</div>
-      <div style="margin-top:8px">Агент просить: ${esc((q.why || []).join("; "))}</div>
-      <ul>${ch}</ul>
-      ${needPwd ? `<div class="grid2"><div class="field"><label>Користувач 1С</label><input id="u-${q.id}" value="${esc(q.changes.user || q.current?.user || "")}"></div>
+    const pending = q.status === "pending", code = q.kind === "code";
+    const st = { pending: ["чекає рішення", "warn"], approved: ["дозволено", "ok"], used: ["дозволено й використано", "ok"], rejected: ["відхилено", "grey"],
+                 stale: ["скасовано", "grey"], merged: ["обʼєднано", "grey"] }[q.status] || [q.status, "grey"];
+    const isNew = !code && q.before && !q.before.copy && q.after?.copy;
+    return `<div class="req ${pending ? "pending" : ""}">
+      <div style="display:flex;justify-content:space-between"><b>${code ? "Зміна даних у базі" : "База"} «${esc(q.base)}»${isNew ? " — нова" : ""}</b>
+        <span class="pill ${st[1]}">${esc(st[0])}</span></div>
+      <div class="muted">${fmtTs(q.ts)} · запит з чату${code && pending ? ` · діє до ${fmtTime(q.expires)}` : ""}</div>
+      ${q.reason ? `<div class="muted">${esc(q.reason)}</div>` : ""}
+      ${q.before ? reqIdentity(code ? q.before : (q.after || q.before)) : ""}
+      ${code ? reqCode(q) : reqChanges(q)}
+      ${pending && isNew ? `<div class="grid2"><div class="field"><label>Користувач 1С</label><input id="u-${q.id}" value="${esc(q.after.user || "")}"></div>
         <div class="field"><label>Пароль (вводите лише ви)</label><input type="password" id="p-${q.id}"></div></div>` : ""}
-      ${q.status === "pending" ? `<div class="note" style="margin:8px 0">Дозволяйте, лише якщо ви самі просили про це в чаті${q.is_new_base ? " і це справді <b>копія</b> бази" : ""}.</div>
-        <button class="btn primary" onclick="decide('${q.id}',true)">Дозволити</button> <button class="btn" onclick="decide('${q.id}',false)">Відхилити</button>` : ""}
+      ${pending ? `<div class="note" style="margin:8px 0">${code ? "Дозвіл одноразовий: лише для цього коду й цієї бази. Прочитайте весь код перед рішенням."
+          : `Дозволяйте, лише якщо самі просили про це в чаті${isNew ? ", а <b>шлях або сервер та імʼя вище — саме вашої копії</b>" : ""}.`}</div>
+        <button class="btn primary" onclick="decide('${q.id}',true)">${code ? "Застосувати зміну" : "Дозволити"}</button> <button class="btn" onclick="decide('${q.id}',false)">Відхилити</button>` : ""}
     </div>`;
   };
   return `<h1>Запити асистента</h1>
-    <p class="sub">Що розширює права (позначка «копія», зміна даних, конфігурація, нові сервери), агент не може ввімкнути сам — лише ви тут.</p>
+    <p class="sub">Розширення прав і зміни даних із підтвердженням дозволяєте лише ви. Якщо налаштування бази зміняться, поки запит чекає, його буде скасовано.</p>
+    ${r.ok ? "" : `<div class="errbox">${esc(r.error)}</div>`}
     ${reqs.length ? reqs.map(card).join("") : '<div class="empty">Запитів немає.</div>'}`;
 }
 async function decide(id, yes) {
   const extra = yes ? { user: $("u-" + id)?.value || "", password: $("p-" + id)?.value || "" } : {};
   const r = await api.resolve_request(id, yes, extra);
-  toast(r.ok ? (yes ? "Дозволено. Можна повертатися в чат." : "Відхилено") : "Помилка: " + r.error);
+  toast(r.ok ? (yes ? "Дозволено. Можна повертатися в чат." : "Відхилено") : "Не виконано: " + r.error);
   render("requests");
 }
 
@@ -444,7 +491,10 @@ function eventText(e) {
   if (e.tool === "run_query") return `${t}: ${e.rows ?? 0} рядків`;
   if (e.tool === "describe_object") return `${t}: ${e.object || ""}`;
   if (e.tool === "list_metadata") return `${t}: ${e.kind || ""}${e.mask ? " «" + e.mask + "»" : ""}`;
-  if (e.tool === "preview_code") return e.success ? `${t} — успішно, зміни відкочено` : t;
+  if (e.warning && /УВАГА/.test(e.warning)) return `${t}: ${e.warning}`;
+  if (e.tool === "preview_code") return e.success ? `${t} — успішно, транзакцію відкочено` : t;
+  if (e.tool === "apply_code" && e.waiting) return `${t}: чекає схвалення в Пульті`;
+  if (e.tool === "auto_disconnect") return `${t}: ${e.reason || ""}`;
   if (e.tool === "apply_code") return e.success ? `${t} — застосовано` : t;
   if (e.tool === "panel_request") return `${t}: ${e.approved ? "дозволено" : "відхилено"}`;
   if (e.requested && Object.keys(e.requested).length) return `${t} (частина — на підтвердження)`;
@@ -595,7 +645,19 @@ async function start(real) {
   const st = await api.state(); S = st; badge("reqBadge", st.pending || 0);
   render(await api.start_page());
   api.health().then(r => badge("healthBadge", r.checks.filter(c => c.st !== "ok").length)).catch(() => {});
-  setInterval(async () => { if (document.hidden) return; const s = await api.state(); if (s.ok) { if (s.pending > (start.lastPending ?? s.pending) && current === "requests") render("requests"); else if (s.pending > (start.lastPending ?? s.pending)) toast("Новий запит від асистента — «Запити асистента»"); start.lastPending = s.pending; badge("reqBadge", s.pending); } }, 5000);
+  let seen = new Set(st.pending_ids || []);
+  setInterval(async () => {
+    if (document.hidden) return;
+    const s = await api.state();
+    if (!s.ok) return;
+    badge("reqBadge", s.pending);
+    const ids = s.pending_ids || [], fresh = ids.some(x => !seen.has(x));
+    seen = new Set(ids);
+    if (s.goto) return render(s.goto);
+    // перемальовуємо лише через новий запит, щоб не стерти введений пароль
+    if (fresh && current === "requests") render("requests");
+    else if (fresh) toast("Новий запит від асистента — «Запити асистента»");
+  }, 3000);
 }
 window.addEventListener("pywebviewready", () => start(true));
 setTimeout(() => { if (!window.pywebview) start(false); }, 1500);

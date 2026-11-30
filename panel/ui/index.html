@@ -97,7 +97,7 @@
   .req.pending { border-color: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
   .req ul { margin: 8px 0; padding-left: 20px; }
   .menu { position: relative; display: inline-block; }
-  .menu-list { display: none; position: absolute; right: 0; top: 100%; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.12); z-index: 5; min-width: 230px; padding: 4px; }
+  .menu-list { display: none; position: fixed; overflow-y: auto; box-sizing: border-box; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.12); z-index: 5; min-width: 230px; padding: 4px; }
   .menu.open .menu-list { display: block; }
   .menu-list button { all: unset; display: block; width: 100%; box-sizing: border-box; padding: 8px 12px; border-radius: 6px; cursor: pointer; }
   .menu-list button:hover { background: var(--bg); }
@@ -211,8 +211,24 @@ async function pageBases() {
       : `<div class="empty">Ще немає жодної бази. Натисніть «Додати базу» або напишіть агенту: «Додай базу D:\\Бази\\Моя копія».</div>`}
     ${unl}`;
 }
-function toggleMenu(btn) { const m = btn.parentElement, open = m.classList.contains("open"); document.querySelectorAll(".menu.open").forEach(x => x.classList.remove("open")); if (!open) m.classList.add("open"); }
-document.addEventListener("click", e => { if (!e.target.closest(".menu")) document.querySelectorAll(".menu.open").forEach(x => x.classList.remove("open")); });
+const closeMenus = () => document.querySelectorAll(".menu.open").forEach(x => x.classList.remove("open"));
+function toggleMenu(btn) {
+  const m = btn.parentElement, open = m.classList.contains("open");
+  closeMenus();
+  if (open) return;
+  m.classList.add("open");
+  // Меню лежить поверх таблиці (інакше її край його обрізає). Мало місця знизу: розкриваємо вгору, зовсім мало: з прокруткою.
+  const list = m.querySelector(".menu-list"), r = btn.getBoundingClientRect(), gap = 4, edge = 8;
+  list.style.maxHeight = "none";
+  const h = list.offsetHeight, below = innerHeight - r.bottom - gap - edge, above = r.top - gap - edge;
+  const up = h > below && above > below, height = Math.min(h, up ? above : below);
+  list.style.maxHeight = height + "px";
+  list.style.top = (up ? r.top - gap - height : r.bottom + gap) + "px";
+  list.style.right = Math.max(edge, innerWidth - r.right) + "px";
+}
+document.addEventListener("click", e => { if (!e.target.closest(".menu") || e.target.closest(".menu-list button")) closeMenus(); });
+document.addEventListener("scroll", e => { if (!e.target.closest?.(".menu-list")) closeMenus(); }, true);  // прокрутка сторінки, а не самого меню
+addEventListener("resize", closeMenus);
 
 async function testBase(id) {
   toast("Підключаюсь до 1С…");

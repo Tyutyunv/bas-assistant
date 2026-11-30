@@ -64,6 +64,22 @@ if (-not $py) {
 Write-Host "    $py"
 
 # ── 2. Програма: з локальної копії, git або zip ──
+function Update-App {
+    git -C $InstallDir fetch -q origin $Branch 2>&1 | ForEach-Object { "    $_" } | Out-Host
+    if ($LASTEXITCODE) { Fail 'git не зміг завантажити оновлення (перевірте інтернет)' }
+    git -C $InstallDir merge -q --ff-only FETCH_HEAD 2>$null | Out-Null
+    if (-not $LASTEXITCODE) { return }
+    # Історію на GitHub могли переписати. Переходимо на неї, лише якщо файлів програми ніхто не змінював.
+    $changes = @(git -C $InstallDir status --porcelain 2>$null)
+    if ($LASTEXITCODE -or $changes.Count) { Fail "у папці програми $InstallDir є ваші зміни, тому оновлення зупинено. Збережіть їх в іншому місці, приберіть із папки й повторіть" }
+    $keep = 'before-update-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+    git -C $InstallDir branch $keep 2>&1 | Out-Null
+    if ($LASTEXITCODE) { Fail 'git не зміг зберегти попередню версію, тому оновлення зупинено' }
+    git -C $InstallDir reset -q --hard FETCH_HEAD 2>&1 | Out-Null
+    if ($LASTEXITCODE) { Fail 'git не зміг перейти на нову версію' }
+    Write-Host "    Історію на GitHub змінено. Попередню версію збережено в гілці $keep"
+    $global:LASTEXITCODE = 0
+}
 $here = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { $null }
 $isLocal = $here -and (Test-Path (Join-Path $here 'bridge\bas_bridge.py'))
 if ($isLocal -and ((Resolve-Path $here).Path -eq (Resolve-Path -LiteralPath $InstallDir -ErrorAction SilentlyContinue).Path)) {
@@ -74,7 +90,7 @@ if ($isLocal -and ((Resolve-Path $here).Path -eq (Resolve-Path -LiteralPath $Ins
     robocopy $here $InstallDir /MIR /XD .git .venv __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { Fail "не вдалося скопіювати файли (robocopy $LASTEXITCODE)" }
 } elseif (Get-Command git -ErrorAction SilentlyContinue) {
-    if (Test-Path (Join-Path $InstallDir '.git')) { Step 'Оновлюю програму (git pull)'; git -C $InstallDir pull --ff-only 2>&1 | ForEach-Object { "    $_" } | Out-Host }
+    if (Test-Path (Join-Path $InstallDir '.git')) { Step 'Оновлюю програму (git)'; Update-App }
     else { Step "Завантажую програму (git clone) в $InstallDir"; git clone -q --depth 1 -b $Branch $Repo $InstallDir 2>&1 | ForEach-Object { "    $_" } | Out-Host }
     if ($LASTEXITCODE) { Fail 'git не зміг завантажити репозиторій' }
 } else {

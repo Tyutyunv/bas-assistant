@@ -48,9 +48,9 @@ def _download(url: str, out: Path, sha256: str = "") -> None:
     except OSError as e:
         raise ToolError(f"не вдалося завантажити {url}: {e}. Перевірте інтернет, проксі й антивірус.") from e
     if total and size != total:
-        raise ToolError(f"файл завантажено не повністю ({size} з {total} байтів) — спробуйте ще раз")
+        raise ToolError(f"файл завантажено не повністю ({size} з {total} байтів). Спробуйте ще раз")
     if sha256 and h.hexdigest().lower() != sha256.lower():
-        raise ToolError("контрольна сума завантаженого файлу не збігається — файл не використано")
+        raise ToolError("контрольна сума завантаженого файлу не збігається, тому файл не використано")
 
 
 def _extract(archive: Path, dst: Path, keep: tuple[str, ...] = ()) -> int:
@@ -126,7 +126,7 @@ def install_cc_skills(python: str) -> str:
         _download(f"{bc.CC_SKILLS_REPO}/archive/HEAD.zip", archive)
         _extract(archive, new, CC_KEEP)
         if not (new / "scripts" / "switch.py").exists() or not any((new / ".claude" / "skills").glob("*/SKILL.md")):
-            raise ToolError("в архіві cc-1c-skills немає очікуваних файлів — можливо, змінилася структура репозиторію")
+            raise ToolError("в архіві cc-1c-skills немає очікуваних файлів. Можливо, змінилася структура репозиторію")
         if (new / "requirements.txt").exists():
             _run([python, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", str(new / "requirements.txt")],
                  "не вдалося встановити бібліотеки Python для скілів", 900)

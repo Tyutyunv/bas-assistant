@@ -240,7 +240,7 @@ def locked(timeout: float = 15):
                     break
                 except OSError:
                     if time.monotonic() > end:
-                        raise ConfigError("налаштування зайняті іншим процесом — спробуйте ще раз") from None
+                        raise ConfigError("налаштування зайняті іншим процесом, спробуйте ще раз") from None
                     time.sleep(0.05)
             _lock_depth = 1
             try:
@@ -391,7 +391,7 @@ def classify(cfg: dict, reg: dict, bid: str, changes: dict) -> tuple[dict, dict,
         if k not in known:
             raise ConfigError(f"невідоме поле «{k}». Доступні: {', '.join(sorted(known))}")
         if k == "password":
-            raise ConfigError("пароль не передається через чат — його вводить людина в Пульті")
+            raise ConfigError("пароль не передається через чат, його вводить людина в Пульті")
         old = cur.get(k)
         if v == old:
             continue
@@ -425,16 +425,16 @@ def classify(cfg: dict, reg: dict, bid: str, changes: dict) -> tuple[dict, dict,
 
 def validate(changes: dict, bid: str | None = None) -> None:
     if bid is not None and not re.fullmatch(r"[a-z0-9_-]{2,40}", bid):
-        raise ConfigError("коротке імʼя бази: 2–40 символів, латиниця в нижньому регістрі, цифри, «-», «_»")
+        raise ConfigError("коротке імʼя бази: від 2 до 40 символів, латиниця в нижньому регістрі, цифри, «-», «_»")
     checks = {"access": ACCESS, "confirm": CONFIRM, "config_access": CONFIG_ACCESS, "approach": APPROACHES, "type": ("file", "server")}
     for k, allowed in checks.items():
         if k in changes and changes[k] not in allowed:
             raise ConfigError(f"«{k}» має бути одним із: {', '.join(allowed)}")
     for k in ("copy", "extensions", "commit_before"):
         if k in changes and not isinstance(changes[k], bool):
-            raise ConfigError(f"«{k}» — true або false")
+            raise ConfigError(f"«{k}» має бути true або false")
     if "checks" in changes and not isinstance(changes["checks"], dict):
-        raise ConfigError("«checks» — обʼєкт {\"bsl_ls\": true, \"syntax\": true, \"tests\": false}")
+        raise ConfigError("«checks» має бути обʼєктом {\"bsl_ls\": true, \"syntax\": true, \"tests\": false}")
 
 
 def apply(cfg: dict, reg: dict, bid: str, changes: dict) -> None:
@@ -638,11 +638,11 @@ def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> di
         req = next((r for r in reqs if r["id"] == req_id), None)
         if not req or req["status"] != "pending":
             why = f": {req['reason']}" if req and req.get("reason") else ""
-            raise ConfigError(f"запит уже не чинний{why}. Нічого не змінено — перевірте список запитів")
+            raise ConfigError(f"запит уже не чинний{why}. Нічого не змінено. Перевірте список запитів")
         if approve and req.get("kind") == "code" and code_hash(req["code"]) != req["code_sha256"]:
             _close(req, "stale", "код у запиті змінено")
             _save_requests(cfg, path, reqs)
-            raise ConfigError("код у запиті змінено — нічого не застосовано")
+            raise ConfigError("код у запиті змінено, тому нічого не застосовано")
         if approve and req.get("kind") != "code":
             apply(cfg, reg, req["base"], {**req["changes"], **(extra or {})})
             save_registry(cfg, path, reg)

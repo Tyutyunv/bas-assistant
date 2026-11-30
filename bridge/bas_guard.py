@@ -55,7 +55,7 @@ def normalize_code(code: str) -> str:
     code = str(code).replace("\r\n", "\n").replace("\r", "\n").replace(" ", " ")
     m = _ODD_CHARS.search(code)
     if m:
-        raise ValueError(f"у коді є недопустимий керівний символ U+{ord(m.group()):04X} — приберіть його")
+        raise ValueError(f"у коді є недопустимий керівний символ U+{ord(m.group()):04X}. Приберіть його")
     return code
 
 
@@ -123,7 +123,7 @@ def check_code(code: str) -> list[str]:
 def explain(bad: list[str]) -> str:
     text = "код містить заборонені дії: " + ", ".join(bad)
     if any(FORBIDDEN_ANYWHERE.get(b) == "tx" for b in bad):
-        text += ". Транзакцію відкриває й завершує Міст — приберіть керування транзакціями з коду"
+        text += ". Транзакцію відкриває й завершує Міст. Приберіть керування транзакціями з коду"
     if "Новый(<імʼя типу>)" in bad:
         text += ". Замість Новый(\"Тип\") пишіть Новый Тип"
     return text

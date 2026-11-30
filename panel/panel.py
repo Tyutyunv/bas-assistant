@@ -90,6 +90,64 @@ def locked(fn):
     return wrap
 
 
+MODULES = ("mcp", "win32com", "comtypes", "webview")  # webview — сам Пульт, решта — Міст
+
+
+def sandbox_copies(module: str) -> list[Path]:
+    """Копії бібліотеки в пісочницях програм із Microsoft Store (напр. Claude Desktop).
+
+    Такій програмі Windows підміняє %APPDATA% власною папкою. Бібліотеку, яку встановив агент усередині Claude,
+    Міст бачить, а Пульт, відкритий ярликом, — ні.
+    """
+    import site
+    try:
+        rel = Path(site.getusersitepackages()).relative_to(os.environ["APPDATA"])
+    except (KeyError, ValueError):
+        return []
+    root = Path(os.environ.get("LOCALAPPDATA", "")) / "Packages"
+    return [p for p in root.glob(f"*/LocalCache/Roaming/{rel.as_posix()}/{module}") if p.is_dir()]
+
+
+def check_modules() -> tuple[list[str], list[str]]:
+    """(бібліотеки, яких не бачить цей процес; бібліотеки, які він бачить лише з пісочниці)."""
+    import importlib.machinery
+    import site
+    importlib.invalidate_caches()  # бібліотеку могли щойно встановити
+    user = os.path.normcase(site.getusersitepackages())
+    main_paths = [p for p in sys.path if os.path.normcase(p) != user]  # без особистої папки бібліотек
+    missing, boxed = [], []
+    for m in MODULES:
+        spec = importlib.util.find_spec(m)
+        if spec is None:
+            missing.append(m)
+            continue
+        if importlib.machinery.PathFinder.find_spec(m, main_paths):
+            continue  # є в основній папці — видно й поза пісочницею
+        where = Path(spec.origin).parent if spec.origin else Path(next(iter(spec.submodule_search_locations)))
+        try:
+            if any(os.path.samefile(where, c) for c in sandbox_copies(m)):
+                boxed.append(m)
+        except OSError:
+            pass
+    return missing, boxed
+
+
+def pip_command() -> str:
+    """Команда PowerShell саме для Python цього Пульта: в основну папку Python, а не в особисту в %APPDATA%."""
+    def q(s) -> str:
+        return "'" + str(s).replace("'", "''") + "'"
+    return f"& {q(python_exe())} -s -m pip install --no-user -r {q(ROOT / 'requirements.txt')}"
+
+
+def pip_console() -> list[str]:
+    """Видиме вікно PowerShell: виконує pip_command() і лишається відкритим, щоб було видно результат."""
+    script = (f"{pip_command()}; $c = $LASTEXITCODE; Write-Host ''; "
+              "if ($c -eq 0) { Write-Host 'Готово. Бібліотеки встановлено.' -ForegroundColor Green } "
+              "else { Write-Host ('Не вдалося встановити, код ' + $c + '. Текст помилки вище.') -ForegroundColor Red }; "
+              "$null = Read-Host 'Натисніть Enter, щоб закрити вікно'; exit $c")
+    return ["powershell.exe", "-NoProfile", "-Command", script]
+
+
 def ok(**kw) -> dict:
     return {"ok": True, **kw}
 
@@ -492,14 +550,14 @@ class Api:
     def health(self) -> dict:
         checks = []
 
-        def add(st, name, text, fix=None):
-            checks.append({"st": st, "name": name, "text": text, "fix": fix})
+        def add(st, name, text, fix=None, cmd=""):
+            checks.append({"st": st, "name": name, "text": text, "fix": fix, "cmd": cmd})
 
         try:
             cfg, path = bc.load()
             reg = bc.load_registry(cfg, path)
             add("ok" if path.exists() else "warn", "Налаштування асистента",
-                str(path) if path.exists() else f"Файлу ще немає — зʼявиться після додавання першої бази ({path})")
+                str(path) if path.exists() else f"Файлу ще немає. Він зʼявиться після додавання першої бази ({path})")
             pending = len([r for r in bc.load_requests(cfg, path) if r["status"] == "pending" and not bc.stale_reason(cfg, reg, r)])
             if pending:
                 add("warn", "Запити асистента", f"Чекають вашого рішення: {pending}", {"action": "goto", "arg": "requests", "label": "Переглянути"})
@@ -524,18 +582,30 @@ class Api:
             else:
                 add("ok", "COM-компонента (comcntr.dll)", dll)
         except OSError:
-            add("err", "COM-компонента (comcntr.dll)", "Не зареєстрована — асистент не зможе підключатися до баз.",
+            add("err", "COM-компонента (comcntr.dll)", "Не зареєстрована, тому асистент не зможе підключатися до баз.",
                 {"action": "register_com", "label": "Зареєструвати"})
 
-        missing = [m for m in ("mcp", "win32com", "comtypes") if importlib.util.find_spec(m) is None]
-        add("err" if missing else "ok", "Python і бібліотеки",
-            f"Бракує: {', '.join(missing)} — запустіть install.ps1 ще раз" if missing else f"Python {sys.version.split()[0]}, mcp, pywin32, comtypes")
+        missing, boxed = check_modules()
+        if missing:
+            inside = [m for m in missing if sandbox_copies(m)]
+            add("err", "Python і бібліотеки", f"Бракує: {', '.join(missing)}. "
+                + (f"Є лише в пісочниці програми з Microsoft Store, напр. Claude ({', '.join(inside)}): агент їх бачить, "
+                   "а Пульт із ярлика не бачить. " if inside else "")
+                + "Натисніть «Встановити»: відкриється PowerShell і встановить бібліотеки. Потрібен інтернет, "
+                  "права адміністратора зазвичай не потрібні.",
+                {"action": "install_python", "label": "Встановити"}, cmd=pip_command())
+        elif boxed:
+            add("warn", "Python і бібліотеки", f"Цей Пульт відкрито з пісочниці, напр. із Claude. Лише в ній є: {', '.join(boxed)}. "
+                "Якщо відкрити Пульт ярликом, він їх не побачить. Закрийте це вікно, відкрийте Пульт ярликом "
+                "і натисніть там «Встановити» (звідси бібліотеки могли б знову потрапити в пісочницю).")
+        else:
+            add("ok", "Python і бібліотеки", f"Python {sys.version.split()[0]}, mcp, pywin32, comtypes, pywebview")
         add("ok" if EXEC_EPF.exists() else "err", "Обробка-виконавець",
-            "BASAssistantExec.epf на місці" if EXEC_EPF.exists() else f"Немає {EXEC_EPF} — без неї не працює зміна даних")
+            "BASAssistantExec.epf на місці" if EXEC_EPF.exists() else f"Немає {EXEC_EPF}. Без цієї обробки не працює зміна даних")
 
         if any(d.get("type") == "server" for d in reg.get("databases", []) if d["id"] in cfg.get("bases", {})):
             for svc in self._services():
-                add("ok" if svc["running"] else "warn", f"Служба «{svc['display']}»", "Працює" if svc["running"] else "Зупинена — серверні бази зараз недоступні.",
+                add("ok" if svc["running"] else "warn", f"Служба «{svc['display']}»", "Працює" if svc["running"] else "Зупинена, тому серверні бази зараз недоступні.",
                     None if svc["running"] else {"action": "start_service", "arg": svc["name"], "label": "Запустити службу"})
 
         tools = bc.dev_tools(cfg)
@@ -590,8 +660,40 @@ class Api:
         threading.Thread(target=run, daemon=True).start()
         return ok(job=action)
 
+    def _install_python(self) -> dict:
+        """Бібліотеки Python у видимому вікні PowerShell; стан — job_status."""
+        job = self._jobs.get("install_python")
+        if job and job["state"] == "running":
+            return ok(job="install_python")
+        missing, boxed = check_modules()
+        if boxed:
+            return fail("Пульт відкрито з пісочниці. Закрийте його, відкрийте ярликом і спробуйте ще раз.")
+        if not missing:
+            return fail("усі бібліотеки вже встановлено")
+        job = {"id": "install_python", "state": "running"}
+        try:
+            p = subprocess.Popen(pip_console(), creationflags=subprocess.CREATE_NEW_CONSOLE)
+        except OSError as e:
+            return fail(f"не вдалося відкрити PowerShell: {e}")
+        self._jobs["install_python"] = job
+
+        def wait():
+            p.wait()  # доки людина не закриє вікно PowerShell
+            left = check_modules()[0]  # судимо за результатом: вікно могли закрити хрестиком
+            if left:
+                job.update(state="error", log=f"досі бракує: {', '.join(left)}. Спробуйте ще раз або виконайте команду вручну")
+            else:
+                job.update(state="done", result="бібліотеки Python встановлено")
+            bc.append_journal({"tool": "panel_install_python", "result": job["state"],
+                               **({"error": job["log"]} if left else {})})
+
+        threading.Thread(target=wait, daemon=True).start()
+        return ok(job="install_python")
+
     def fix(self, action: str, arg: str = "") -> dict:
         """Дії з правами адміністратора — через стандартний запит Windows (UAC); встановлення інструментів — без них."""
+        if action == "install_python":
+            return self._install_python()
         if action in ("install_cc_skills", "install_bsl_ls", "install_java"):
             return self._install_tool(action)
         if action == "start_service":
@@ -615,7 +717,9 @@ def main() -> None:
     if lock is None:
         return
     api = Api(page)
-    win = webview.create_window(TITLE, url=str(UI), js_api=api, width=1240, height=800, min_size=(940, 580))
+    # Сторінку передаємо вікну напряму, а не адресою файлу: інакше pywebview відкриває локальний порт,
+    # а WebView2 після оновлення показує стару сторінку з кешу.
+    win = webview.create_window(TITLE, html=UI.read_text(encoding="utf-8"), js_api=api, width=1240, height=800, min_size=(940, 580))
     api._window = win
     webview.start(private_mode=False, storage_path=str(bc.APP_DIR / "webview"))
 

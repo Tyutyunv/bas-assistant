@@ -47,7 +47,7 @@ class BridgeError(Exception):
 def load_config() -> dict:
     path = bc.follow_moved(CONFIG_PATH)
     if not path.exists():
-        raise BridgeError(f"немає конфігу {path} — відкрийте Пульт (open_panel) і додайте базу")
+        raise BridgeError(f"немає конфігу {path}. Відкрийте Пульт (open_panel) і додайте базу")
     cfg, _ = bc.load(path)
     cfg.setdefault("limits", {})
     cfg["limits"].setdefault("rows", 200)
@@ -68,10 +68,10 @@ def allowed_base(base: str, need: str = "read") -> tuple[dict, dict]:
     cfg = load_config()
     prof = cfg.get("bases", {}).get(base)
     if not prof or prof.get("copy") is not True:
-        raise BridgeError(f"база '{base}' не позначена в конфігу як копія — доступ заборонено")
+        raise BridgeError(f"база '{base}' не позначена в конфігу як копія, доступ заборонено")
     access = prof.get("access", "read")
     if access not in ACCESS_LEVELS:
-        raise BridgeError(f"для бази '{base}' у налаштуваннях невідомий рівень доступу '{access}' — доступ заборонено")
+        raise BridgeError(f"для бази '{base}' у налаштуваннях невідомий рівень доступу '{access}', тому доступ заборонено")
     if ACCESS_LEVELS.index(access) < ACCESS_LEVELS.index(need):
         raise BridgeError(f"для бази '{base}' дозволено лише '{access}'; щоб змінювати дані, "
                           f"власник має вказати \"access\": \"{need}\" у конфігу BAS Асистента")
@@ -369,7 +369,7 @@ def _exec_epf(base: str, db: dict):
     c = _ctx(base, db)  # завжди: тут перевіряється, що зʼєднання відповідає налаштуванням
     if base not in _executors:
         if not EXEC_EPF.exists():
-            raise BridgeError(f"немає {EXEC_EPF} — зберіть обробку epf/src/BASAssistantExec.xml")
+            raise BridgeError(f"немає {EXEC_EPF}. Зберіть обробку epf/src/BASAssistantExec.xml")
         errors = []
         # 1) 8.3.9+: підключення з тимчасового сховища з явним описом захисту від небезпечних дій —
         #    штатний спосіб відкрити СВОЮ довірену обробку без діалогу «Попередження безпеки».
@@ -417,13 +417,13 @@ def _exec(base: str, db: dict, code: str, dry: bool) -> dict:
 def _pending_change(base: str, change_id: str, db: dict) -> dict:
     p = _pending.get(change_id)
     if not p or p["base"] != base:
-        raise BridgeError("немає успішного пробного запуску з таким change_id для цієї бази — спершу preview_code")
+        raise BridgeError("немає успішного пробного запуску з таким change_id для цієї бази. Спершу викличте preview_code")
     if time.time() > p["expires"]:
         _pending.pop(change_id, None)
-        raise BridgeError("пробний запуск застарів (понад 15 хв) — повторіть preview_code")
+        raise BridgeError("пробний запуск застарів (понад 15 хв). Повторіть preview_code")
     if p["fp"] != _fingerprint(db):
         _pending.pop(change_id, None)
-        raise BridgeError("після пробного запуску змінилися реквізити підключення до бази — нічого не застосовано. "
+        raise BridgeError("після пробного запуску змінилися реквізити підключення до бази, тому нічого не застосовано. "
                           "Повторіть preview_code")
     return p
 
@@ -432,7 +432,7 @@ def _apply_exec(base: str, p: dict) -> dict:
     """У COM-потоці, безпосередньо перед записом: база й права ті самі, що під час пробного запуску."""
     _, db = allowed_base(base, "data")
     if _fingerprint(db) != p["fp"]:
-        raise BridgeError("змінилися реквізити підключення до бази — нічого не застосовано. Повторіть preview_code")
+        raise BridgeError("змінилися реквізити підключення до бази, тому нічого не застосовано. Повторіть preview_code")
     return _exec(base, db, p["code"], False)
 
 
@@ -491,7 +491,7 @@ async def base_info(base: str) -> dict:
 @mcp.tool()
 async def list_metadata(base: str, kind: str, mask: str = "") -> dict:
     """Список обʼєктів метаданих одного виду (Справочники, Документы, РегистрыНакопления, Отчеты,
-    Обработки, ОбщиеМодули, HTTPСервисы, …). mask — регулярний вираз по імені або синоніму."""
+    Обработки, ОбщиеМодули, HTTPСервисы, …). mask: регулярний вираз по імені або синоніму."""
     try:
         _, db = allowed_base(base)
         res = await _run(_list_metadata, base, db, kind, mask)
@@ -517,7 +517,7 @@ async def describe_object(base: str, full_name: str) -> dict:
 @mcp.tool()
 async def run_query(base: str, text: str, params: dict | None = None, limit: int = 0) -> dict:
     """Виконати запит мовою запитів 1С (лише читання) і повернути таблицю.
-    params — параметри запиту {Имя: значение} (рядки, числа, дати ISO). limit — максимум рядків
+    params: параметри запиту {Имя: значение} (рядки, числа, дати ISO). limit: максимум рядків
     (за замовчуванням із конфігу). Можна пакетний запит з тимчасовими таблицями (ПОМЕСТИТЬ / УНИЧТОЖИТЬ):
     вони живуть лише в межах цього запиту; повертається результат останнього запиту пакета."""
     try:
@@ -535,12 +535,12 @@ async def run_query(base: str, text: str, params: dict | None = None, limit: int
 async def preview_code(base: str, code: str) -> dict:
     """ПРОБНИЙ запуск коду 1С, що змінює дані (лише для баз з access = "data").
     Код виконується в транзакції, яку Міст потім відкочує, і в безпечному режимі платформи. Видно результат
-    (змінна `Результат`), помилки й повідомлення (`Сообщить`). Це НЕ абсолютна гарантія: код самої конфігурації,
-    який викликає ваш код, може керувати транзакціями. Якщо у відповіді є data_may_have_changed або warning —
+    (змінна `Результат`), помилки й повідомлення (`Сообщить`). Повної гарантії немає: код самої конфігурації,
+    який викликає ваш код, може керувати транзакціями. Якщо у відповіді є data_may_have_changed або warning,
     одразу повідомте користувача. Нічого ризикованого «на пробу» не запускайте.
-    Повертає change_id і confirm бази. confirm = "each" (за замовчуванням): викличте apply_code — зміну
-    схвалить людина в Пульті. confirm = "none" (власник дозволив заздалегідь): якщо пробний запуск робить саме те,
-    що треба, — одразу apply_code і коротко повідомити про зміну.
+    Повертає change_id і confirm бази. confirm = "each" (за замовчуванням): викличте apply_code, і зміну
+    схвалюватиме людина в Пульті. confirm = "none" (власник дозволив заздалегідь): якщо пробний запуск робить саме те,
+    що треба, одразу викличте apply_code і коротко повідомте про зміну.
     Заборонено: керування транзакціями, файли, COM, мережа, запуск програм, фонові завдання, безпечний і
     привілейований режими, Выполнить/Вычислить, Новый("Тип"). Транзакцію відкриває й завершує Міст."""
     try:
@@ -564,7 +564,7 @@ async def preview_code(base: str, code: str) -> dict:
                                          "safe_mode": res["safe_mode"]}}
             res["change_id"] = cid
             res["confirm"] = db.get("confirm", "each")
-            res["next"] = ("apply_code(base, change_id) — підтвердження користувача не потрібне (confirm=none)"
+            res["next"] = ("Викличте apply_code(base, change_id): підтвердження користувача не потрібне (confirm=none)"
                            if res["confirm"] == "none" else
                            "Коротко поясніть користувачу зміну й викличте apply_code(base, change_id): "
                            "Міст покаже код у Пульті й дочекається рішення людини.")
@@ -580,8 +580,8 @@ async def preview_code(base: str, code: str) -> dict:
 async def apply_code(base: str, change_id: str, wait: int = 100) -> dict:
     """ЗАСТОСУВАТИ зміну даних, яку перед тим перевірено preview_code (той самий код, не старіше 15 хв, один раз).
     confirm = "each": Міст показує код у Пульті («Запити асистента») і чекає рішення людини до wait секунд.
-    Згода в чаті його не замінює. Якщо у відповіді needs_approval — попросіть користувача схвалити зміну в Пульті
-    й викличте apply_code ще раз з тим самим change_id. confirm = "none" — застосовується одразу."""
+    Згода в чаті його не замінює. Якщо у відповіді needs_approval, попросіть користувача схвалити зміну в Пульті
+    й викличте apply_code ще раз з тим самим change_id. Якщо confirm = "none", зміна застосовується одразу."""
     try:
         _, db = allowed_base(base, "data")
         p = _pending_change(base, change_id, db)
@@ -604,7 +604,7 @@ async def apply_code(base: str, change_id: str, wait: int = 100) -> dict:
                 _pending.pop(change_id, None)
                 raise BridgeError("людина відхилила зміну в Пульті" if state == "rejected" else
                                   "запит на зміну вже не чинний" + (f": {reason}" if reason else "")
-                                  + ". Нічого не застосовано — за потреби повторіть preview_code")
+                                  + ". Нічого не застосовано. За потреби повторіть preview_code")
             # за час очікування налаштування могли змінитися
             _, db = allowed_base(base, "data")
             p = _pending_change(base, change_id, db)
@@ -652,26 +652,26 @@ async def project_info(base: str) -> dict:
         res["approach_meaning"] = APPROACH_TEXT.get(v["approach"], "")
         res["platform_bin"] = db.get("v8path", "")
         res["xml_dump"] = str(Path(v["project_dir"]) / "src" / "cf") if v["project_dir"] else ""
-        res["designer_tools"] = ("Вивантаження / перевірка / завантаження конфігурації — designer_dump, designer_check, "
+        res["designer_tools"] = ("Вивантаження, перевірка й завантаження конфігурації: designer_dump, designer_check, "
                                  "designer_load (пароль бази Міст підставляє сам; не просіть його й не запускайте 1cv8 напряму).")
         trs = _testrunner_status()
         res["testrunner"] = {"active_base": trs.get("active", ""), "this_base_active": trs.get("active") == base,
                              "config": trs.get("configs", {}).get(base, ""),
-                             "hint": "Тести YaXUnit (yaxunit-runner) — під активну базу; перемкнути: testrunner_setup(base)."}
+                             "hint": "Тести YaXUnit (yaxunit-runner) працюють з активною базою. Перемкнути її: testrunner_setup(base)."}
         res["designer_tools"] += (" Розширення: designer_extensions, designer_dump/load/check з extension. "
                                   "Окремі обʼєкти: designer_dump(objects=[...]).")
         compat = str((v.get("info") or {}).get("compatibility") or "")
         if "8_2" in compat or "8.2" in compat or "8_1" in compat:
-            res["testrunner"]["hint"] = ("Режим сумісності 8.2: розширень і YaXUnit тут немає — тести недоступні; "
-                                         "перевірка — designer_check і відкриття форми в 1С.")
+            res["testrunner"]["hint"] = ("Режим сумісності 8.2: розширень і YaXUnit тут немає, тому тести недоступні. "
+                                         "Перевіряйте через designer_check і відкривайте форму в 1С.")
         tools = bc.dev_tools(cfg)
         res["dev_tools"] = {**tools, "hint": (
             "Перевірка коду BSL LS: bsl_ls_cmd (або MCP bsl-language-server, якщо підключено). "
-            "Скіли 1С (meta-*, form-*, cfe-*, epf-*, skd-*) — у робочій папці після settings_project_files."
-            + (f" Бракує: {', '.join(tools['missing'])} — попросіть користувача відкрити Пульт → «Стан системи» → «Встановити»."
+            "Скіли 1С (meta-*, form-*, cfe-*, epf-*, skd-*) зʼявляться в робочій папці після settings_project_files."
+            + (f" Бракує: {', '.join(tools['missing'])}. Попросіть користувача відкрити Пульт → «Стан системи» і натиснути «Встановити» або «Завантажити»."
                if tools["missing"] else ""))}
         if v.get("project_dir_auto"):
-            res["hint"] = ("Робоча папка — за замовчуванням у каталозі даних асистента. Інше місце: "
+            res["hint"] = ("Робоча папка за замовчуванням лежить у каталозі даних асистента. Інше місце: "
                            "settings_update_base(base, {\"project_dir\": \"...\"}).")
         audit({"tool": "project_info", "base": base})
         return res
@@ -698,9 +698,9 @@ def _change_locked(base: str, changes: dict, is_new: bool) -> tuple[dict, dict, 
     cfg, path, reg = _settings_ctx()
     exists = base in cfg["bases"]
     if is_new and exists:
-        raise BridgeError(f"база «{base}» уже є — змінюйте її через settings_update_base")
+        raise BridgeError(f"база «{base}» уже є. Змінюйте її через settings_update_base")
     if not is_new and not exists:
-        raise BridgeError(f"бази «{base}» немає — додайте через settings_add_base")
+        raise BridgeError(f"бази «{base}» немає. Додайте її через settings_add_base")
     bc.validate(changes, base if is_new else None)
     if is_new:
         changes = {**changes, "copy": True}  # нова база стає доступною лише після підтвердження людиною
@@ -733,7 +733,7 @@ def _change_locked(base: str, changes: dict, is_new: bool) -> tuple[dict, dict, 
         res.update({"needs_approval": req["changes"], "request": req["id"],
                     "message": "Ці зміни розширюють права, тому їх підтверджує людина в Пульті"
                                + (" (там же вводиться пароль до бази)" if is_new else "")
-                               + ". Пульт відкрито — попросіть користувача перевірити шлях до бази й права та натиснути "
+                               + ". Пульт відкрито, попросіть користувача перевірити шлях до бази й права та натиснути "
                                  "«Дозволити». До рішення не змінюйте цю базу: запит буде скасовано."})
     return res, safe, risky
 
@@ -769,10 +769,10 @@ async def settings_get() -> dict:
 
 @mcp.tool()
 async def settings_add_base(base: str, fields: dict) -> dict:
-    """Додати базу (копію) до асистента з чату. base — коротке імʼя латиницею (demo-upp).
+    """Додати базу (копію) до асистента з чату. base: коротке імʼя латиницею (demo-upp).
     fields: name, type ("file" → path | "server" → server + ref), user, note, rules, access, config_access,
     project_dir, approach, prefix, marker_begin, marker_end, checks, commit_before.
-    Пароль НЕ передавайте — його введе людина в Пульті. Підтвердження «це копія» та розширення прав
+    Пароль НЕ передавайте, його введе людина в Пульті. Підтвердження «це копія» та розширення прав
     людина робить у Пульті: інструмент відкриє його сам. Якщо база вже є в реєстрі підключень
     (settings_get → registry_only), достатньо base і полів доступу."""
     try:
@@ -785,7 +785,7 @@ async def settings_add_base(base: str, fields: dict) -> dict:
 async def settings_update_base(base: str, fields: dict) -> dict:
     """Змінити налаштування бази з чату (ті самі поля, що в settings_add_base). Безпечні зміни
     (назва, примітка, правила, робоча папка, префікс/маркери, перевірки, зменшення прав)
-    застосовуються одразу; розширення прав і зміна шляху/сервера копії — запитом на підтвердження в Пульті."""
+    застосовуються одразу. Розширення прав і зміну шляху/сервера копії підтверджує людина в Пульті."""
     try:
         return _change(base, fields or {}, False)
     except Exception as e:  # noqa: BLE001
@@ -873,7 +873,7 @@ EXT_RE = re.compile(r"^[\w.-]{1,80}$")
 
 def _ext_name(extension: str) -> str:
     if extension and not EXT_RE.match(extension):
-        raise BridgeError("імʼя розширення — літери, цифри, «_», «.», «-»")
+        raise BridgeError("імʼя розширення може містити лише літери, цифри, «_», «.» і «-»")
     return extension
 
 
@@ -911,7 +911,7 @@ def _designer_ctx(base: str, need: str) -> tuple[dict, dict, Path]:
     v = bc.base_view(cfg, reg, base)
     lvl = v["config_access"] if v["config_access"] in bc.CONFIG_ACCESS else "none"
     if bc.CONFIG_ACCESS.index(lvl) < bc.CONFIG_ACCESS.index(need):
-        raise BridgeError(f"для бази '{base}' рівень роботи з конфігурацією — '{lvl}' ({CONFIG_ACCESS_TEXT.get(lvl, '')}); "
+        raise BridgeError(f"для бази '{base}' заданий рівень роботи з конфігурацією '{lvl}' ({CONFIG_ACCESS_TEXT.get(lvl, '')}); "
                           f"потрібен '{need}'. Підвищити може людина: settings_update_base(base, "
                           f"{{\"config_access\": \"{need}\"}}) створить запит на підтвердження в Пульті.")
     v8 = Path(db.get("v8path") or bc.default_v8path(reg)) / "1cv8.exe"
@@ -985,15 +985,15 @@ async def _designer_wait(job: dict, wait: int) -> dict:
 @mcp.tool()
 async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", extension: str = "",
                         objects: list[str] | None = None, overwrite_local: bool = False, wait: int = 110) -> dict:
-    """Вивантажити конфігурацію бази в XML (Конфігуратор /DumpConfigToFiles). Пароль бази Міст підставляє сам —
+    """Вивантажити конфігурацію бази в XML (Конфігуратор /DumpConfigToFiles). Пароль бази Міст підставляє сам,
     НЕ просіть його в користувача. Потрібен рівень config_access ≥ read.
-    target_dir — за замовчуванням <project_dir>\\src\\cf (для розширення — <project_dir>\\src\\cfe\\<імʼя>).
+    target_dir: за замовчуванням <project_dir>\\src\\cf (для розширення <project_dir>\\src\\cfe\\<імʼя>).
     mode: auto (лише зміни, якщо вивантаження вже є; інакше повне) | full | changes.
-    extension — імʼя розширення (список — designer_extensions). objects — вивантажити лише ці обʼєкти
-    (напр. ["Документ.РеализацияТоваровУслуг", "ОбщийМодуль.ОбщегоНазначения"]) — швидко для великих конфігурацій.
+    extension: імʼя розширення (список дає designer_extensions). objects: вивантажити лише ці обʼєкти
+    (напр. ["Документ.РеализацияТоваровУслуг", "ОбщийМодуль.ОбщегоНазначения"]). Для великих конфігурацій це швидше.
     Якщо в каталозі є незакомічені правки, вивантаження зупиниться, щоб їх не стерти: закомітьте їх у git.
-    overwrite_local=true — стерти їх; лише якщо користувач прямо про це попросив.
-    wait — скільки секунд чекати результату (далі — designer_status)."""
+    overwrite_local=true стирає їх. Вказуйте, лише якщо користувач прямо про це попросив.
+    wait: скільки секунд чекати результату (потім викликайте designer_status)."""
     try:
         v, db, logs = _designer_ctx(base, "read")
         ext = _ext_name(extension)
@@ -1028,11 +1028,11 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
 async def designer_check(base: str, modes: list[str] | None = None, full: bool = False, extension: str = "",
                          wait: int = 110) -> dict:
     """Синтакс-контроль модулів платформою (/CheckModules) у базі. Пароль Міст підставляє сам.
-    modes — за замовчуванням за типом форм бази: звичайні → -ThickClientOrdinaryApplication -Server -ExternalConnection,
-    керовані → -ThinClient -Server -ExternalConnection. Свої — з переліку: -ThinClient -WebClient -Server
+    modes: за замовчуванням за типом форм бази: звичайні → -ThickClientOrdinaryApplication -Server -ExternalConnection,
+    керовані → -ThinClient -Server -ExternalConnection. Свої режими виберіть із переліку: -ThinClient -WebClient -Server
     -ExternalConnection -ThickClientOrdinaryApplication -ThickClientManagedApplication -ExtendedModulesCheck та ін.
-    full=true — повна перевірка конфігурації (/CheckConfig з -ConfigLogIntegrity -IncorrectReferences): довше,
-    але знаходить биті посилання й помилки метаданих. extension — перевірити розширення.
+    full=true запускає повну перевірку конфігурації (/CheckConfig з -ConfigLogIntegrity -IncorrectReferences): довше,
+    але знаходить биті посилання й помилки метаданих. extension: перевірити розширення.
     Перевіряється конфігурація В БАЗІ: після правок у файлах спершу designer_load (без update_db)."""
     try:
         v, db, logs = _designer_ctx(base, "read")
@@ -1059,9 +1059,9 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
                         extension: str = "", wait: int = 110) -> dict:
     """Завантажити XML-файли в конфігурацію копії (/LoadConfigFromFiles), за потреби одразу оновити БД (/UpdateDBCfg).
     Потрібен config_access = load. Перед цим зробіть обовʼязкові перевірки з project_info (BSL LS тощо) і коміт.
-    files — відносні шляхи для часткового завантаження (напр. "CommonModules/Х/Ext/Module.bsl", "Catalogs/Y.xml");
-    без files — повне завантаження каталогу. source_dir — за замовчуванням <project_dir>\\src\\cf.
-    extension — завантажити розширення (з <project_dir>\\src\\cfe\\<імʼя>); якщо його ще немає в базі — буде створено.
+    files: відносні шляхи для часткового завантаження (напр. "CommonModules/Х/Ext/Module.bsl", "Catalogs/Y.xml");
+    без files завантажується весь каталог. source_dir: за замовчуванням <project_dir>\\src\\cf.
+    extension: завантажити розширення (з <project_dir>\\src\\cfe\\<імʼя>); якщо його ще немає в базі, воно буде створене.
     Для розширень потрібен ще дозвіл «встановлювати розширення» (extensions = true).
     COM-зʼєднання з базою Міст закриває сам."""
     try:
@@ -1072,7 +1072,7 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
                               f"settings_update_base(base, {{\"extensions\": true}}) → підтвердження в Пульті.")
         src = Path(source_dir) if source_dir else Path(v["project_dir"]) / "src" / ("cfe" if ext else "cf") / ext
         if not (src / "Configuration.xml").exists():
-            raise BridgeError(f"у каталозі {src} немає Configuration.xml — це не XML-вивантаження конфігурації")
+            raise BridgeError(f"у каталозі {src} немає Configuration.xml, тому це не XML-вивантаження конфігурації")
         ops = ["/LoadConfigFromFiles", str(src)]
         extra: dict = {"dir": str(src), "update_db": update_db}
         if files:
@@ -1113,12 +1113,12 @@ async def designer_extensions(base: str, wait: int = 60) -> dict:
 
 @mcp.tool()
 async def designer_status(job: str = "", wait: int = 60) -> dict:
-    """Стан операції Конфігуратора (designer_dump / designer_check / designer_load). Без job — список операцій."""
+    """Стан операції Конфігуратора (designer_dump / designer_check / designer_load). Без job повертає список операцій."""
     if not job:
         return {"jobs": [{k: j[k] for k in ("job", "base", "kind", "state", "started")} for j in _jobs.values()]}
     j = _jobs.get(job)
     if not j:
-        return {"error": f"операції '{job}' немає (Міст міг перезапуститися — запустіть знову)"}
+        return {"error": f"операції '{job}' немає (Міст міг перезапуститися). Запустіть її знову"}
     return await _designer_wait(j, wait)
 
 
@@ -1134,8 +1134,8 @@ async def testrunner_setup(base: str, activate: bool = True, config_dir: str = "
     """Налаштувати тест-ранер YaXUnit (MCP yaxunit-runner) під базу асистента: створити
     <config_dir>/yaxunit-runner-<base>.yml (без пароля), зробити базу активною для тест-ранера й перевести
     запис yaxunit-runner у .mcp.json проєктів на запуск через Міст (пароль Міст передає сам, у файли не пише).
-    Потрібні: база-копія, config_access = load, робоча папка project_dir. Після виклику — перезапустити
-    сесію агента, щоб тест-ранер стартував з новою базою. config_dir — каталог YAML (запамʼятовується)."""
+    Потрібні: база-копія, config_access = load, робоча папка project_dir. Після виклику перезапустіть
+    сесію агента, щоб тест-ранер стартував з новою базою. config_dir: каталог YAML (запамʼятовується)."""
     try:
         import bas_testrunner as tr
         with bc.locked():

@@ -107,7 +107,7 @@ def init(a) -> dict:
             if folder.exists():
                 lnk = folder / "BAS Асистент — Пульт.lnk"
                 try:
-                    shortcut(pythonw_exe(), f'"{PANEL}" "--config={cfg_path}"', lnk, ROOT, "BAS Асистент — налаштування, журнал, запити")
+                    shortcut(pythonw_exe(), f'"{PANEL}" "--config={cfg_path}"', lnk, ROOT, "BAS Асистент: налаштування, журнал, запити")
                     shortcuts.append(str(lnk))
                 except Exception as e:  # noqa: BLE001
                     skipped.append(f"ярлик {folder}: {e}")
@@ -124,7 +124,7 @@ def init(a) -> dict:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="BAS Асистент — налаштування після встановлення")
+    p = argparse.ArgumentParser(description="BAS Асистент: налаштування після встановлення")
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("init")
     i.add_argument("--data-dir", default=str(bc.APP_DIR))

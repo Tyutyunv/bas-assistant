@@ -74,7 +74,7 @@ def yaml_text(v: dict, reg: dict) -> str:
         conn = f"File='{v['path']}';"
     lines = [
         f"# Конфіг mcp-onec-test-runner для бази «{v['name']}» ({v['id']}).",
-        "# Створено BAS Асистентом — змінюйте налаштування бази в Пульті / з чату, файл буде перезаписано.",
+        "# Створено BAS Асистентом. Змінюйте налаштування бази в Пульті або з чату: цей файл буде перезаписано.",
         f"# Пароль сюди не пишеться: тест-ранер отримує його від Мосту через змінну середовища {PWD_ENV}.",
         "",
         "app:",
@@ -219,7 +219,7 @@ def main(argv: list[str]) -> int:
         env.update(platform_env(cfg, path, v.get("v8path") or bc.default_v8path(reg)))
         bc.append_journal({"tool": "testrunner_start", "base": base})
     except Exception as e:  # noqa: BLE001
-        print(f"BAS Асистент: тест-ранер не налаштовано — {e}", file=sys.stderr)
+        print(f"BAS Асистент: тест-ранер не налаштовано: {e}", file=sys.stderr)
         env.pop("SPRING_CONFIG_IMPORT", None)
     return subprocess.call(cmd, env=env)  # stdin/stdout успадковуються — MCP-протокол іде напряму до Java
 

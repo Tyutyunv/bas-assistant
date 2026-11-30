@@ -1,5 +1,5 @@
 ﻿<#
-  BAS Асистент — встановлення однією командою.
+  BAS Асистент: встановлення однією командою.
 
   З інтернету (запускає AI-агент або людина в PowerShell):
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Tyutyunv/bas-assistant/main/install.ps1).TrimStart([char]0xFEFF))) -DataDir 'D:\BAS-Assistant'
@@ -12,10 +12,10 @@
     -DataDir        де зберігати налаштування, журнал, проєкти (за замовчуванням %APPDATA%\BAS-Assistant)
     -Connect        auto | none | claude-desktop,cursor,opencode,vscode,windsurf,gemini,codex
     -Project        папка проєкту Claude Code, куди прописати Міст (.mcp.json)
-    -InstallPython  якщо Python 3.10+ немає — встановити Python 3.12 через winget
+    -InstallPython  якщо Python 3.10+ немає, встановити Python 3.12 через winget
     -NoPanel        не відкривати Пульт після встановлення
     -NoShortcut     не створювати ярлики
-  Підсумок — останній рядок «BAS_SETUP_RESULT {json}».
+  Підсумок виводиться в останньому рядку: «BAS_SETUP_RESULT {json}».
 #>
 [CmdletBinding()]
 param(

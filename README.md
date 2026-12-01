@@ -119,6 +119,7 @@ MCP-сервер `bridge/bas_bridge.py`. Підключається до баз�
 - `tools/ordinary-forms/of_container.py` розпаковує `Form.bin` у `Module.bsl` + `form.txt`, збирає назад і вставляє доробки командою `insert`.
 - `skills/ordinary-forms/SKILL.md` пояснює, як правити звичайні форми.
 - `skills/bas-change/SKILL.md` описує зміну даних, конфігурацій, розширень і EPF/ERF через Міст і скіли cc-1c-skills.
+- `skills/bas-economy/SKILL.md` задає ощадливий режим (одна роль за раз, модель за складністю, цільові запити), щоб не вичерпувати ліміти.
 - `rules/form-customization.md` описує програмну доробку звичайних і керованих форм, яка не заважає оновлювати типову.
 - `examples/ordinary-form-patch/` містить приклад доробки (кнопка, сторінка, поле).
 

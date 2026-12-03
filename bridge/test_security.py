@@ -205,8 +205,91 @@ class CodeCheck(unittest.TestCase):
         for c in ('З = Новый Запрос; З.Текст = "ВЫБРАТЬ\n| 1 // Выполнить(\n|ИЗ Справочник.Валюты"; Р = З.Выполнить().Выбрать();',
                   'Об = Справочники.Валюты.СоздатьЭлемент(); Об.Наименование = "УдалитьФайлы()"; Об.Записать();',
                   "Док.Записать(РежимЗаписиДокумента.Проведение); // ЗафиксироватьТранзакцию()",
-                  "Д = '20260101'; Сообщить(\"НачатьТранзакцию\"); М = Новый Массив(2);"):
+                  "Д = '20260101'; Сообщить(\"НачатьТранзакцию\"); М = Новый Массив(2);",
+                  'З = Новый ЗаписьXML; З.УстановитьСтроку(); З.ЗаписатьНачалоЭлемента("a"); Р = З.Закрыть();',
+                  'З = Новый ЗаписьJSON; З.УстановитьСтроку(); Ч = Новый ЧтениеXML; Ч.УстановитьСтроку("<a/>");'):
             self.good(c)
+
+    def test_writers_cannot_open_files(self):
+        for c in ('З = Новый ЗаписьXML; З.ОткрытьФайл("c:\\x.xml");', 'З = Новый ЗаписьJSON; З.openfile("x");',
+                  'Ч = Новый ЧтениеXML; Ч.ОткрытьФайл("x");'):
+            self.bad(c)
+        self.assertIn("params", g.explain(g.check_code('З.ОткрытьФайл("x");')))
+
+
+class Params(unittest.TestCase):
+    def test_valid(self):
+        p = {"Сума": 1.5, "Список": [1, "a", None, {"Ч": True}], "Дата": "2026-01-02"}
+        self.assertEqual(b.check_params(p), p)
+        self.assertEqual(b.check_params(None), {})
+
+    def test_invalid(self):
+        for p in ({"не імʼя": 1}, {"А": {"1x": 2}}, [1, 2], {"А": object()}, {"А": "x" * (b.PARAMS_LIMIT + 1)}):
+            with self.assertRaises(b.BridgeError):
+                b.check_params(p)
+
+    def test_human_sees_params(self):
+        shown = b._shown_code("А = 1;", {"Сума": 5})
+        self.assertTrue(shown.startswith("А = 1;"))
+        self.assertIn('//  "Сума": 5', shown)
+        self.assertEqual(b._shown_code("А = 1;", {}), "А = 1;")
+        self.assertEqual(g.check_code(shown), [])  # параметри йдуть коментарем і не міняють перевірку
+
+
+class Uuids(unittest.TestCase):
+    U = ["%08d-0000-0000-0000-000000000000" % i for i in range(10)]
+
+    def setUp(self):
+        self.src = Path(tempfile.mkdtemp(dir=TMP))
+        (self.src / "Catalogs").mkdir()
+        (self.src / "ConfigDumpInfo.xml").write_text(
+            f'<ConfigVersions><Metadata name="Catalog.А" id="{self.U[1]}" configVersion="x">'
+            f'<Metadata name="Catalog.А.Attribute.Р" id="{self.U[2]}"/></Metadata></ConfigVersions>', encoding="utf-8")
+
+    def obj(self, name, own, attrs=(), types=()):
+        body = "".join(f'<Attribute uuid="{a}"/>' for a in attrs) + "".join(f"<xr:TypeId>{t}</xr:TypeId>" for t in types)
+        (self.src / "Catalogs" / f"{name}.xml").write_text(f'<Catalog uuid="{own}">{body}</Catalog>', encoding="utf-8")
+        return f"Catalogs/{name}.xml"
+
+    def test_existing_object_is_fine(self):
+        f = self.obj("А", self.U[1], [self.U[2], self.U[3]], [self.U[1]])  # TypeId = uuid обʼєкта: так буває
+        self.assertEqual(g.uuid_conflicts(self.src, [f])[0], [])
+
+    def test_copied_object(self):
+        f = self.obj("Б", self.U[5], [self.U[2]])
+        self.assertIn("Catalog.А", " ".join(g.uuid_conflicts(self.src, [f])[0]))
+
+    def test_duplicate_inside_object(self):
+        f = self.obj("Б", self.U[5], [self.U[6], self.U[6]])
+        self.assertIn(self.U[6], " ".join(g.uuid_conflicts(self.src, [f])[0]))
+
+    def test_duplicate_between_files_and_types(self):
+        a = self.obj("Б", self.U[5], [self.U[6]], [self.U[8]])
+        c = self.obj("В", self.U[7], [self.U[6]], [self.U[8]])
+        text = " ".join(g.uuid_conflicts(self.src, [a, c])[0])
+        self.assertIn(self.U[6], text)
+        self.assertIn("TypeId", text)
+
+
+class CheckLog(unittest.TestCase):
+    LOG = ("{МодульСеанса(2,5)}: Очікується вираз\n\tА =<<?>> ; (Перевірка: Сервер)\n"
+           "{ОбщийМодуль.М.Модуль(10,1)}: Змінна не визначена (Х)\n")
+
+    def test_entries_and_baseline(self):
+        self.assertEqual(len(b._check_entries(self.LOG)), 2)
+        self.assertEqual(b._check_entries("Синтаксических ошибок не обнаружено!"), [])
+        bf = TMP / "baseline.json"
+        job: dict = {}
+        b._summarize_check(job, self.LOG, False, "save", bf)
+        self.assertEqual(job["errors_total"], 2)
+        moved = self.LOG.replace("(2,5)", "(7,5)") + "{ОбщийМодуль.М.Модуль(12,1)}: Нова помилка\n"
+        job = {"log": "x"}
+        b._summarize_check(job, moved, False, "compare", bf)
+        self.assertEqual(job["errors"], ["{ОбщийМодуль.М.Модуль(12,1)}: Нова помилка"])  # зсув рядків — не нова помилка
+        self.assertNotIn("log", job)
+        job = {}
+        b._summarize_check(job, "", True, "compare", bf)
+        self.assertEqual(job["result"], "помилок не виявлено")
 
 
 class LocalEdits(unittest.TestCase):
@@ -344,8 +427,46 @@ class Live(unittest.TestCase):
     def test_error_rolls_back(self):
         r = self.raw(SET % "x" + "А = 1 / 0;", False)
         self.assertFalse(r["success"])
+        self.assertTrue(r["error"], r)
         self.assertNotIn("data_may_have_changed", r)
         self.assertEqual(self.value(), "base")
+
+    def test_errors_are_never_success(self):
+        for code in ('Выполнить("А = 1 / 0;");', 'Попытка А = 1/0; Исключение ВызватьИсключение "зовнішня"; КонецПопытки;',
+                     'ВызватьИсключение "";'):
+            r = self.raw(SET % "x" + code, False)
+            self.assertFalse(r["success"], code)
+            self.assertTrue(r["error"], code)
+        self.assertEqual(self.value(), "base")
+
+    def test_event_log_errors_are_returned(self):
+        r = self.raw('ЗаписьЖурналаРегистрации("bas.test", УровеньЖурналаРегистрации.Ошибка, , , "справжня причина");'
+                     'ВызватьИсключение "У цій транзакції вже відбувалися помилки";')
+        self.assertIn("справжня причина", r.get("event_log", ""), r)
+        self.assertIn("перехопив код конфігурації", r.get("warning", ""))
+
+    def test_params(self):
+        code = ('Результат = Параметры.Значение + " " + Параметры.Список.Количество() + " " '
+                '+ Формат(Параметры.Дата, "ДФ=yyyy-MM-dd") + " " + Параметры.Вкладено.Ч;' + SET.replace('"%s"', "Параметры.Значение"))
+        p = run(b.preview_code("tst", code, {"Значение": "p1", "Список": [1, {"а": 1}], "Дата": "2026-01-02",
+                                             "Вкладено": {"Ч": 5}, "Н": None}))
+        self.assertEqual(p.get("result"), "p1 2 2026-01-02 5", p)
+        self.assertEqual(self.value(), "base")
+        self.assertTrue(run(b.apply_code("tst", p["change_id"]))["success"])
+        self.assertEqual(self.value(), "p1")
+
+    def test_params_are_part_of_the_approval(self):
+        edit(lambda cfg, reg: cfg["bases"]["tst"].update(confirm="each"))
+        p = run(b.preview_code("tst", SET.replace('"%s"', "Параметры.В"), {"В": "з параметра"}))
+        r = run(b.apply_code("tst", p["change_id"], wait=0))
+        self.assertIn('"В": "з параметра"', reqs("pending")[0]["code"])
+        bc.resolve_request(r["request"], True)
+        self.assertTrue(run(b.apply_code("tst", p["change_id"], wait=0))["success"])
+        self.assertEqual(self.value(), "з параметра")
+
+    def test_query_date_param_is_not_shifted(self):
+        r = run(b.run_query("tst", "ВЫБРАТЬ &Д КАК Д", {"Д": "2026-01-02"}))
+        self.assertTrue(str(r["rows"][0][0]).startswith("2026-01-02"), r)
 
     # ── схвалення ──
 
@@ -454,6 +575,23 @@ class Live(unittest.TestCase):
         self.assertNotIn("tst", b._connections)
 
     # ── Конфігуратор ──
+
+    def test_load_with_check_reports_only_new_errors(self):
+        b._safe_mode_warned.clear()
+        edit(lambda cfg, reg: cfg["bases"]["tst"].update(dev={"project_dir": str(TMP / "proj")}))
+        try:
+            self.assertEqual(run(b.designer_check("tst", baseline="save", wait=200))["state"], "done")
+            src = TMP / "proj" / "src" / "cf"
+            self.assertEqual(run(b.designer_dump("tst", wait=200))["state"], "done")
+            (src / "Ext").mkdir(exist_ok=True)
+            (src / "Ext" / "SessionModule.bsl").write_text("Процедура П()\n\tА = ;\nКонецПроцедуры\n", encoding="utf-8-sig")
+            r = run(b.designer_load("tst", update_db=True, check=True, wait=300))
+            self.assertEqual(r["state"], "check_failed", r)
+            self.assertTrue(r["check"]["errors"] and all("МодульСеанса" in e for e in r["check"]["errors"]), r)
+            self.assertNotIn("log", r["check"])
+        finally:
+            (TMP / "proj" / "src" / "cf" / "Ext" / "SessionModule.bsl").write_text("", encoding="utf-8-sig")
+            run(b.designer_load("tst", update_db=True, wait=300))
 
     def test_dump_protects_local_edits(self):
         out = TMP / "dump"

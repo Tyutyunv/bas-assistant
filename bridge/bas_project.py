@@ -62,7 +62,7 @@ def agents_md(v: dict) -> str:
     bsl_cmd = bc.dev_tools(None).get("bsl_ls_cmd")
     checks = [n for k, n in (("bsl_ls", "BSL Language Server, зважати лише на нові зауваження відносно стану до правки"
                               + (f": `{bsl_cmd}`" if bsl_cmd else " (не встановлено: Пульт → «Стан системи»)")),
-                             ("syntax", "синтакс-контроль платформою: `designer_check` (після `designer_load` без оновлення БД)"),
+                             ("syntax", "синтакс-контроль платформою: `designer_load(..., check=true)` або окремо `designer_check` (лише нові помилки відносно базового рівня, `baseline=\"save\"` до правок)"),
                              ("tests", "тести YaXUnit")) if chk.get(k)]
     info = v.get("info") or {}
     conf = f"{info.get('synonym', '')} {info.get('version', '')}".strip() or "не перевірено"

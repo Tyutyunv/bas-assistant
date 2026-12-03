@@ -26,7 +26,8 @@ FORBIDDEN = [
     "ЗначениеВФайл", "ValueToFile", "ЗаписьТекста", "TextWriter", "ТекстовыйДокумент", "TextDocument",
     "ТабличныйДокумент", "SpreadsheetDocument", "ДвоичныеДанные", "BinaryData",
     "ФайловыеПотоки", "FileStreams", "ФайловыйПоток", "FileStream",
-    "ЗаписьXML", "XMLWriter", "ЗаписьJSON", "JSONWriter", "ЗаписьHTML", "HTMLWriter",
+    # ЗаписьXML і ЗаписьJSON дозволені: у файл вони пишуть лише через ОткрытьФайл, а його заборонено нижче.
+    "ЗаписьHTML", "HTMLWriter",
     "ЗаписьFastInfoset", "FastInfosetWriter", "ЗаписьДанных", "DataWriter", "ЗаписьZipФайла", "ZipFileWriter",
     "УстановитьМонопольныйРежим", "SetExclusiveMode", "ЗавершитьРаботуСистемы", "Exit",
     "УстановитьПривилегированныйРежим", "SetPrivilegedMode", "ПользователиИнформационнойБазы", "InfoBaseUsers",
@@ -41,6 +42,7 @@ FORBIDDEN_ANYWHERE = {
     "УстановитьБезопасныйРежим": "", "SetSafeMode": "",
     "УстановитьОтключениеБезопасногоРежима": "", "SetSafeModeDisabled": "",
     "ВыполнитьКод": "", "ВыполнитьЗащищенно": "", "ВыполнитьИзолированно": "",
+    "ОткрытьФайл": "file", "OpenFile": "file",
 }
 _FORBIDDEN = {w.casefold(): w for w in FORBIDDEN}
 _ANYWHERE = {w.casefold(): w for w in FORBIDDEN_ANYWHERE}
@@ -126,6 +128,9 @@ def explain(bad: list[str]) -> str:
         text += ". Транзакцію відкриває й завершує Міст. Приберіть керування транзакціями з коду"
     if "Новый(<імʼя типу>)" in bad:
         text += ". Замість Новый(\"Тип\") пишіть Новый Тип"
+    if any(FORBIDDEN_ANYWHERE.get(b) == "file" for b in bad):
+        text += (". ЗаписьXML і ЗаписьJSON пишіть у рядок (УстановитьСтроку / Закрыть), ЧтениеXML і ЧтениеJSON "
+                 "читайте з рядка (УстановитьСтроку). Дані ззовні передавайте через params")
     return text
 
 
@@ -187,3 +192,78 @@ def local_changes_error(out: Path) -> str:
         "Каталог не під захистом git: створіть репозиторій і закомітьте файли, або вивантажте в інший каталог"
     return (f"вивантаження може стерти локальні правки в {out} ({len(files)}): "
             f"{', '.join(files[:10])}{more}. {tip}.")
+
+
+# ───────────────────────────── повтори UUID у файлах для завантаження ─────────────────────────────
+
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_UUID_ATTR = re.compile(rf'\suuid="({_UUID})"')
+_UUID_TYPE = re.compile(rf"<xr:(?:TypeId|ValueId)>({_UUID})<")
+_DUMP_ID = re.compile(rf'<Metadata name="([^"]+)" id="({_UUID})"')
+MAX_UUID_FILES = 3000
+
+
+def _dump_ids(src: Path) -> dict[str, str]:
+    """uuid → обʼєкт верхнього рівня («Catalog.Товары») з ConfigDumpInfo.xml останнього вивантаження."""
+    info = src / "ConfigDumpInfo.xml"
+    if not info.exists():
+        return {}
+    text = info.read_text(encoding="utf-8-sig", errors="replace")
+    return {m.group(2).lower(): ".".join(m.group(1).split(".")[:2]) for m in _DUMP_ID.finditer(text)}
+
+
+def _changed_xml(src: Path) -> list[str]:
+    """XML-файли метаданих, змінені після останнього вивантаження (git або час зміни)."""
+    files, _how = local_changes(src)
+    return [f.replace("\\", "/") for f in files
+            if f.lower().endswith(".xml") and "/ext/" not in "/" + f.replace("\\", "/").lower()]
+
+
+def uuid_conflicts(src: Path, files: list[str] | None = None) -> tuple[list[str], str]:
+    """Повтори UUID, через які платформа відповідає лише «Помилка перетворення даних XML» без місця.
+
+    Найчастіша причина — обʼєкт чи реквізит скопійовано з наявного без нових UUID. Перевіряємо:
+      * один uuid="…" двічі серед файлів для завантаження (в одному файлі чи в різних);
+      * TypeId/ValueId двічі;
+      * uuid, який в останньому вивантаженні (ConfigDumpInfo.xml) належить іншому обʼєкту.
+    TypeId, що збігається з uuid самого обʼєкта, трапляється в типових конфігураціях і помилкою не є.
+    files: відносні шляхи часткового завантаження; без них — XML, змінені після вивантаження.
+    Повертає (опис проблем, примітка).
+    """
+    src = Path(src)
+    note = ""
+    if files is None:
+        files = _changed_xml(src)
+        if len(files) > MAX_UUID_FILES:
+            return [], f"змінено понад {MAX_UUID_FILES} XML-файлів, повтори UUID не перевірялися"
+    files = [f for f in files if f.lower().endswith(".xml") and "/ext/" not in "/" + f.replace("\\", "/").lower()
+             and Path(f).name not in ("Configuration.xml", "ConfigDumpInfo.xml")]
+    if not files:
+        return [], note
+    dump = _dump_ids(src)
+    attrs: dict[str, list[str]] = {}
+    types: dict[str, list[str]] = {}
+    problems: list[str] = []
+    for rel in files:
+        p = src / rel
+        if not p.exists():
+            continue
+        text = p.read_text(encoding="utf-8-sig", errors="replace")
+        own = _UUID_ATTR.search(text)
+        owner = dump.get(own.group(1).lower(), "") if own else ""
+        for m in _UUID_ATTR.finditer(text):
+            attrs.setdefault(m.group(1).lower(), []).append(rel)
+        for m in _UUID_TYPE.finditer(text):
+            types.setdefault(m.group(1).lower(), []).append(rel)
+        # Для нового обʼєкта owner порожній, тож будь-який його uuid із вивантаження — це копія без нових UUID.
+        for u in dict.fromkeys(m.group(1).lower() for m in _UUID_ATTR.finditer(text)):
+            other = dump.get(u)
+            if other and other != owner:
+                problems.append(f"{rel}: uuid {u} уже належить обʼєкту {other}")
+    for u, where in attrs.items():
+        if len(where) > 1:
+            problems.append(f"uuid {u} повторюється: {', '.join(sorted(set(where)))}" + (f" ({len(where)} рази)" if len(set(where)) == 1 else ""))
+    for u, where in types.items():
+        if len(where) > 1:
+            problems.append(f"TypeId/ValueId {u} повторюється: {', '.join(sorted(set(where)))}")
+    return list(dict.fromkeys(problems)), note

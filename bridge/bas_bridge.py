@@ -1054,6 +1054,32 @@ async def designer_check(base: str, modes: list[str] | None = None, full: bool =
         return _err(e)
 
 
+def _check_root_partial(src: Path, lst: list[str], ext: str) -> None:
+    """Захист кореня конфігурації під час часткового завантаження.
+
+    Якщо в списку є Configuration.xml, платформа разом із ним бере з каталогу Ext/ модулі сеансу, прикладної
+    програми, звичайної прикладної програми, зовнішнього зʼєднання, а також довідку, логотип, заставку й командний
+    інтерфейс. Файл, якого в Ext/ немає, платформа вважає порожнім і затирає ним цей обʼєкт у базі. Так 2026-12-02
+    було стерто кореневі модулі двох копій. Тому без кореневих модулів в Ext/ таке завантаження заборонено.
+    Самі файли Ext/ у список не вносяться: платформа їх не приймає окремо («Невідомий обʼєкт метаданих Ext»).
+    """
+    if ext:
+        return
+    if any(f.lower().startswith("ext/") for f in lst):
+        raise BridgeError("файли кореня (Ext/...) окремо не завантажуються: внесіть у список лише Configuration.xml, "
+                          "а повну папку Ext/ з актуального вивантаження бази покладіть поруч із ним")
+    if not any(f.lower() == "configuration.xml" for f in lst):
+        return
+    root = src / "Ext"
+    modules = sorted(p.name for p in root.glob("*Module.bsl")) if root.is_dir() else []
+    if not modules:
+        raise BridgeError(
+            f"у списку є Configuration.xml, але в {root} немає кореневих модулів (SessionModule.bsl, "
+            "ManagedApplicationModule.bsl тощо). Платформа затре ними модулі сеансу й прикладної програми в базі. "
+            "Скопіюйте повну папку Ext/ з актуального вивантаження цієї бази (designer_dump) у каталог завантаження "
+            "й повторіть; після завантаження звірте корінь: designer_dump(base, objects=[\"Configuration\"]).")
+
+
 @mcp.tool()
 async def designer_load(base: str, files: list[str] | None = None, source_dir: str = "", update_db: bool = False,
                         extension: str = "", wait: int = 110) -> dict:
@@ -1083,6 +1109,7 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
                 raise BridgeError(f"файлів немає у {src}: {missing[:10]}")
             if not lst:
                 raise BridgeError("нічого завантажувати (службові файли підтримки частково не завантажуються)")
+            _check_root_partial(src, lst, ext)
             listfile = logs / f"load-list-{base}-{_stamp()}.txt"
             listfile.write_text("\n".join(str(src / f) for f in lst), encoding="utf-8-sig")
             ops += ["-listFile", str(listfile), "-partial", "-updateConfigDumpInfo"]

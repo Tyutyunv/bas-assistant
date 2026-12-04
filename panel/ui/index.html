@@ -152,7 +152,7 @@ let api = new Proxy(demoApi, { get: (t, k) => t[k] || (async () => ({ ok: true }
 
 const accessLabel = { read: ["Лише читання", "grey"], data: ["Зміна даних", "warn"] };
 const cfgLabel = { none: "не чіпати", read: "читання", edit: "правки у файлах", load: "завантаження в базу" };
-const epfLabel = { off: "вимкнено", each: "питати щоразу", allowed: "без питань для перевіреної версії" };
+const epfLabel = { off: "вимкнено", each: "питати щоразу", allowed: "без питань для перевіреної версії", free: "без жодних питань" };
 const kindLabel = { read: ["Читання", "grey"], preview: ["Пробно", "info"], change: ["Змінено", "warn"], blocked: ["Відмова", "err"], settings: ["Налаштування", "info"] };
 const toolText = { run_query: "Запит", describe_object: "Структура обʼєкта", list_metadata: "Список обʼєктів", base_info: "Відомості про базу",
   list_bases: "Список баз", preview_code: "Пробний запуск", apply_code: "Зміна даних", disconnect: "Відключення", project_info: "Налаштування бази",
@@ -305,7 +305,8 @@ function drawEditor(err) {
     <details ${E.run_epf && E.run_epf !== "off" ? "open" : ""}><summary class="muted" style="cursor:pointer;margin:6px 0">Запуск обробок у клієнті 1С (Конвертація даних, правила обміну)</summary>
     <div class="field"><label>Запуск зовнішніх обробок</label>${radio("run_epf", [["off", "Вимкнено"],
       ["each", "Питати щоразу", "перед кожним запуском ви бачите тут обробку, її хеш SHA-256 і параметр"],
-      ["allowed", "Не питати для перевіреної версії", "питати лише про нову обробку або змінений файл"]])}</div>
+      ["allowed", "Не питати для перевіреної версії", "питати лише про нову обробку або змінений файл"],
+      ["free", "Не питати взагалі", "будь-яка обробка з робочої папки, зокрема нова чи змінена, запускається одразу"]])}</div>
     ${E.run_epf && E.run_epf !== "off" ? `<div class="field"><label>Каталог обміну</label><div style="display:flex;gap:6px"><input data-k="exchange_dir" value="${esc(E.exchange_dir || "")}" placeholder="D:\\Обмін\\KD"><button class="btn" onclick="ebrowse('exchange_dir')">Огляд…</button></div>
       <div class="hint">Міст передає цей каталог обробці й показує, які файли в ньому зʼявилися. Обробки беруться лише з ${esc(E.project_dir || "<робоча папка>")}\\epf.</div></div>
       <div class="errbox">Обробка виконується з правами користувача 1С у клієнті й технічно <b>не обмежена</b> каталогом обміну: вона може читати й писати будь-які файли та змінювати дані копії. Дозволяйте лише обробки, які ви перевірили.</div>
@@ -345,9 +346,15 @@ const PRESETS = [
     v: { access: "read", confirm: "each", config_access: "load", extensions: false } },
   { id: "full", t: "Повний доступ на копії", d: "також змінювати дані (кожну зміну ви схвалюєте в Пульті) і встановлювати розширення",
     v: { access: "data", confirm: "each", config_access: "load", extensions: true } },
+  { id: "trusted", t: "Повний доступ без підтверджень", d: "усе те саме, але агент сам застосовує зміни даних, завантажує конфігурацію й запускає будь-які обробки з робочої папки; ви нічого не схвалюєте. Лише для копії, яку не шкода відновити з резервної копії",
+    v: { access: "data", confirm: "none", config_access: "load", extensions: true, run_epf: "free" } },
 ];
 const presetOf = e => (PRESETS.find(p => Object.entries(p.v).every(([k, v]) => (e[k] ?? "") === v)) || {}).id || "";
-function applyPreset(id) { Object.assign(E, PRESETS.find(p => p.id === id).v); drawEditor(); }
+function applyPreset(id) {
+  Object.assign(E, PRESETS.find(p => p.id === id).v);
+  if (E.run_epf && E.run_epf !== "off" && !E.exchange_dir && E.project_dir) E.exchange_dir = E.project_dir + "\\exchange";
+  drawEditor();
+}
 const is82 = e => /8[._][12]/.test(String(e.info?.compatibility || ""));
 async function edetect() {
   esave(); $("edetect").textContent = "Шукаю в модулях…";

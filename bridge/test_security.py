@@ -438,6 +438,20 @@ class EnterpriseRun(unittest.TestCase):
         (self.proj / "epf" / "t.epf").write_bytes(b"v2")
         self.assertTrue(self.call().get("needs_approval"))
 
+    def test_free_runs_new_and_changed_without_request(self):
+        self.base(run_epf="free")
+        self.assertEqual(self.call(wait=60)["state"], "done")
+        (self.proj / "epf" / "t.epf").write_bytes(b"v2")
+        self.assertEqual(self.call(wait=60)["state"], "done")
+        self.assertEqual(reqs(), [])
+        (self.proj / "evil.epf").write_bytes(b"x")
+        self.assertIn("error", self.call(epf=r"..\evil.epf"))  # каталог обробок обмежений і тут
+
+    def test_agent_cannot_set_free(self):
+        run(b.settings_update_base("tst", {"run_epf": "free"}))
+        self.assertEqual(len(reqs("pending")), 1)
+        self.assertEqual(view("tst")["run_epf"], "each")
+
     def test_trust_is_dropped_when_exchange_dir_changes(self):
         self.base(run_epf="allowed")
         self.approved_run()

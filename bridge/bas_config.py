@@ -72,7 +72,7 @@ ACCESS = ("read", "data")
 CONFIRM = ("each", "none")
 CONFIG_ACCESS = ("none", "read", "edit", "load")
 APPROACHES = ("config", "extension", "external")
-RUN_EPF = ("off", "each", "allowed")  # запуск зовнішніх обробок у клієнті 1С (enterprise_run)
+RUN_EPF = ("off", "each", "allowed", "free")  # запуск зовнішніх обробок у клієнті 1С (enterprise_run)
 
 REG_FIELDS = ("name", "type", "path", "server", "ref", "user", "password", "v8path")
 PROF_FIELDS = ("copy", "access", "confirm", "config_access", "extensions", "run_epf", "exchange_dir", "note", "rules")
@@ -414,7 +414,7 @@ def classify(cfg: dict, reg: dict, bid: str, changes: dict) -> tuple[dict, dict,
             if r: why.append("встановлювати розширення й обробки в базу")
         elif k == "run_epf":
             r = _rank(RUN_EPF, v) > _rank(RUN_EPF, old)
-            if r: why.append("запускати зовнішні обробки в клієнті 1С" + (" без підтвердження кожного запуску" if v == "allowed" else ""))
+            if r: why.append("запускати зовнішні обробки в клієнті 1С" + ({"allowed": " без підтвердження перевіреної версії", "free": " БЕЗ ЖОДНИХ ПІДТВЕРДЖЕНЬ (нові й змінені обробки теж)"}.get(v, "")))
         elif k == "exchange_dir":
             r = bool(v)  # каталог, куди обробки пишуть файли, задає лише людина
             if r: why.append(f"каталог обміну для обробок «{v}»")

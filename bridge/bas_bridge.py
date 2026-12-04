@@ -780,6 +780,7 @@ async def project_info(base: str) -> dict:
             "off": "запуск зовнішніх обробок у клієнті 1С вимкнено",
             "each": "enterprise_run: обробки з <project_dir>\\epf, кожен запуск дозволяє людина в Пульті",
             "allowed": "enterprise_run: обробки з <project_dir>\\epf; людина підтверджує лише нову або змінену обробку",
+            "free": "enterprise_run: будь-яка обробка з <project_dir>\\epf запускається без підтверджень",
         }.get(v.get("run_epf") or "off", "")
         res["approach_meaning"] = APPROACH_TEXT.get(v["approach"], "")
         res["platform_bin"] = db.get("v8path", "")
@@ -904,7 +905,7 @@ async def settings_add_base(base: str, fields: dict) -> dict:
     """Додати базу (копію) до асистента з чату. base: коротке імʼя латиницею (demo-upp).
     fields: name, type ("file" → path | "server" → server + ref), user, note, rules, access, config_access,
     project_dir, approach, prefix, marker_begin, marker_end, checks, commit_before,
-    run_epf ("off" | "each" | "allowed": запуск обробок у клієнті 1С), exchange_dir (каталог обміну для обробок).
+    run_epf ("off" | "each" | "allowed" | "free": запуск обробок у клієнті 1С), exchange_dir (каталог обміну для обробок).
     Пароль НЕ передавайте, його введе людина в Пульті. Підтвердження «це копія» та розширення прав
     людина робить у Пульті: інструмент відкриє його сам. Якщо база вже є в реєстрі підключень
     (settings_get → registry_only), достатньо base і полів доступу."""
@@ -1547,6 +1548,7 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
     Для зміни даних кодом використовуйте preview_code/apply_code, а не цей інструмент.
     Умови: у базі run_epf = each або allowed і заданий exchange_dir (обидва вмикає лише людина в Пульті;
     settings_update_base лише створить запит). Обробка лише з <project_dir>\\epf.
+    run_epf = free: без підтверджень (людина ввімкнула це для копії в Пульті).
     run_epf = each: перед КОЖНИМ запуском людина бачить у Пульті базу, обробку з SHA-256 і параметр і натискає
     «Дозволити». allowed: повторне підтвердження потрібне, лише якщо змінився файл обробки (хеш).
     Якщо у відповіді needs_approval, попросіть користувача дозволити запуск у Пульті й викличте enterprise_run
@@ -1562,7 +1564,7 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
     try:
         v, db, logs = _designer_ctx(base, "none")
         level = db.get("run_epf", "off")
-        if level not in ("each", "allowed"):
+        if level not in ("each", "allowed", "free"):
             raise BridgeError(f"для бази '{base}' запуск обробок вимкнено (run_epf = off). Увімкнути може лише людина: "
                               f"settings_update_base(\"{base}\", {{\"run_epf\": \"each\"}}) створить запит у Пульті")
         if not db.get("exchange_dir"):
@@ -1582,7 +1584,8 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
                "run_mode": mode,
                "expires": dt.datetime.fromtimestamp(time.time() + EPF_REQUEST_TTL).isoformat(timespec="seconds")}
         cfg, path, reg = await asyncio.to_thread(_settings_ctx)
-        approval = "allowed" if await asyncio.to_thread(bc.epf_trusted, cfg, reg, base, rel, sha) else ""
+        approval = (level if level == "free" else
+                    "allowed" if await asyncio.to_thread(bc.epf_trusted, cfg, reg, base, rel, sha) else "")
         end = time.monotonic() + max(0, min(int(wait), 600))
         if not approval:
             rid, created = await asyncio.to_thread(_ask_epf_approval, base, run)
@@ -1604,7 +1607,7 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
                                   + ". Нічого не запущено")
             # за час очікування налаштування чи файл могли змінитися
             v, db, logs = _designer_ctx(base, "none")
-            if db.get("run_epf", "off") not in ("each", "allowed") or str(Path(db.get("exchange_dir") or "")) != run["exchange_dir"]:
+            if db.get("run_epf", "off") not in ("each", "allowed", "free") or str(Path(db.get("exchange_dir") or "")) != run["exchange_dir"]:
                 raise BridgeError("налаштування запуску обробок змінилися, тому нічого не запущено. Повторіть виклик")
             if await asyncio.to_thread(bc.file_sha256, f) != sha:
                 raise BridgeError("файл обробки змінився після дозволу, тому нічого не запущено. Повторіть виклик")

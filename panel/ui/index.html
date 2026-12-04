@@ -133,6 +133,9 @@ const demoApi = {
   start_page: async () => "bases",
   state: async () => ({ ok: true, config: "демо", data_dir: "демо", servers: ["127.0.0.1"], unlinked: [], pending: 1, version: "демо", bases: [DEMO_BASE] }),
   requests: async () => ({ ok: true, requests: [
+    { id: "r3", kind: "epf", ts: "2026-11-29T14:20:00", base: "demo-upp", status: "pending", why: ["запустити зовнішню обробку в клієнті 1С"], changes: {}, expires: "2026-11-29T14:50:00", run_epf: "each",
+      before: { type: "file", path: "D:\\Бази\\Демо УПП", user: "Адмін" },
+      run: { epf: "ВивантаженняПравил.epf", epf_path: "D:\\Проєкти\\demo-upp\\epf\\ВивантаженняПравил.epf", sha256: "3f7a0c1e9b2d4a6c8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d", param: "rules=Обмін.xml", exchange_dir: "D:\\Обмін\\KD", run_mode: "ordinary" } },
     { id: "r2", kind: "code", ts: "2026-11-29T14:12:00", base: "demo-upp", status: "pending", why: ["змінити дані в базі"], changes: {}, expires: "2026-11-29T14:25:00", change_id: "a1b2c3d4e5f6",
       before: { type: "file", path: "D:\\Бази\\Демо УПП", user: "Адмін" }, code: "Об = Справочники.Валюты.СоздатьЭлемент();\nОб.Наименование = \"TST\";\nОб.Записать();\nРезультат = Об.Код;",
       preview: { result: "999", messages: "Створено: TST", safe_mode: true } },
@@ -149,14 +152,17 @@ let api = new Proxy(demoApi, { get: (t, k) => t[k] || (async () => ({ ok: true }
 
 const accessLabel = { read: ["Лише читання", "grey"], data: ["Зміна даних", "warn"] };
 const cfgLabel = { none: "не чіпати", read: "читання", edit: "правки у файлах", load: "завантаження в базу" };
+const epfLabel = { off: "вимкнено", each: "питати щоразу", allowed: "без питань для перевіреної версії" };
 const kindLabel = { read: ["Читання", "grey"], preview: ["Пробно", "info"], change: ["Змінено", "warn"], blocked: ["Відмова", "err"], settings: ["Налаштування", "info"] };
 const toolText = { run_query: "Запит", describe_object: "Структура обʼєкта", list_metadata: "Список обʼєктів", base_info: "Відомості про базу",
   list_bases: "Список баз", preview_code: "Пробний запуск", apply_code: "Зміна даних", disconnect: "Відключення", project_info: "Налаштування бази",
   settings_add_base: "Додано базу з чату", settings_update_base: "Змінено налаштування з чату", settings_remove_base: "Прибрано базу з чату",
   auto_disconnect: "Автоматичне відключення", project_files: "Файли проєкту", panel_request: "Рішення за запитом", panel_save_base: "Збережено в Пульті", panel_remove_base: "Прибрано в Пульті",
   panel_launch: "Запуск 1С", panel_dump_config: "Вивантаження конфігурації", panel_agent_connect: "Підключено агента", panel_agent_disconnect: "Відключено агента",
-  panel_install_python: "Встановлення бібліотек Python", panel_settings: "Налаштування Пульта", panel_move_data_dir: "Перенесено каталог даних" };
+  panel_install_python: "Встановлення бібліотек Python", panel_settings: "Налаштування Пульта", panel_move_data_dir: "Перенесено каталог даних",
+  enterprise_run: "Запуск обробки в 1С", enterprise_run_done: "Обробку завершено" };
 const fieldText = { copy: "це копія", access: "доступ до даних", confirm: "підтвердження змін", config_access: "робота з конфігурацією", extensions: "встановлення розширень",
+  run_epf: "запуск обробок у клієнті 1С", exchange_dir: "каталог обміну",
   name: "назва", type: "тип", path: "каталог", server: "сервер", ref: "імʼя на сервері", user: "користувач", note: "примітка", rules: "правила", project_dir: "робоча папка",
   approach: "спосіб доробок", prefix: "префікс", marker_begin: "маркер початку", marker_end: "маркер кінця", checks: "перевірки", commit_before: "коміт перед правками", v8path: "платформа" };
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -295,7 +301,16 @@ function drawEditor(err) {
     <div class="field"><label>Дані</label>${radio("access", [["read", "Лише читання", "структура, запити, аналіз"], ["data", "Зміна даних", "спершу пробний запуск, потім застосування; усе записується в журнал"]])}</div>
     ${E.access === "data" ? `<div class="field"><label>Підтвердження змін даних</label>${radio("confirm", [["each", "Питати щоразу", "кожну зміну ви схвалюєте в Пульті, де видно весь код"], ["none", "Не питати", "після успішного пробного запуску агент застосовує зміну сам"]])}</div>` : ""}
     <div class="field"><label>Конфігурація</label>${radio("config_access", [["none", "Не чіпати"], ["read", "Аналіз", "вивантажувати й читати"], ["edit", "Правки у файлах", "змінювати XML, у базу не завантажувати"], ["load", "Завантаження в базу", "після перевірок, лише в цю копію"]])}</div>
-    <label class="chk"><input type="checkbox" data-k="extensions" ${E.extensions ? "checked" : ""}> Дозволити встановлювати в базу розширення й зовнішні обробки</label></details>`;
+    <label class="chk"><input type="checkbox" data-k="extensions" ${E.extensions ? "checked" : ""}> Дозволити встановлювати в базу розширення й зовнішні обробки</label></details>
+    <details ${E.run_epf && E.run_epf !== "off" ? "open" : ""}><summary class="muted" style="cursor:pointer;margin:6px 0">Запуск обробок у клієнті 1С (Конвертація даних, правила обміну)</summary>
+    <div class="field"><label>Запуск зовнішніх обробок</label>${radio("run_epf", [["off", "Вимкнено"],
+      ["each", "Питати щоразу", "перед кожним запуском ви бачите тут обробку, її хеш SHA-256 і параметр"],
+      ["allowed", "Не питати для перевіреної версії", "питати лише про нову обробку або змінений файл"]])}</div>
+    ${E.run_epf && E.run_epf !== "off" ? `<div class="field"><label>Каталог обміну</label><div style="display:flex;gap:6px"><input data-k="exchange_dir" value="${esc(E.exchange_dir || "")}" placeholder="D:\\Обмін\\KD"><button class="btn" onclick="ebrowse('exchange_dir')">Огляд…</button></div>
+      <div class="hint">Міст передає цей каталог обробці й показує, які файли в ньому зʼявилися. Обробки беруться лише з ${esc(E.project_dir || "<робоча папка>")}\\epf.</div></div>
+      <div class="errbox">Обробка виконується з правами користувача 1С у клієнті й технічно <b>не обмежена</b> каталогом обміну: вона може читати й писати будь-які файли та змінювати дані копії. Дозволяйте лише обробки, які ви перевірили.</div>
+      <div class="hint">Перед відкриттям обробки 1С може показати «Попередження безпеки» й чекатиме, доки ви натиснете «Так» у її вікні. Щоб воно не зʼявлялося, вимкніть користувачу 1С захист від небезпечних дій у самій копії.</div>` : ""}
+    </details>`;
   if (etab === "dev") body = `
     <div class="field"><label>Робоча папка проєкту</label><div style="display:flex;gap:6px"><input data-k="project_dir" value="${esc(E.project_dir)}" placeholder="D:\\Проєкти\\${esc(E.id)}"><button class="btn" onclick="ebrowse('project_dir')">Огляд…</button></div>
       <div class="hint">Тут XML-вивантаження (src\\cf), git і файли для агентів (AGENTS.md, скіли).</div></div>
@@ -430,7 +445,8 @@ async function finishWizard() {
 // Картка показує все, що схвалює людина: саму базу, усі зміни «було → стане» або повний код.
 const fmtTime = ts => { const d = new Date(ts); return isNaN(d) ? "" : d.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" }); };
 const reqVal = (k, v) => k === "access" ? (accessLabel[v] || [v])[0] : k === "config_access" ? (cfgLabel[v] || v)
-  : k === "confirm" ? ({ each: "питати щоразу", none: "не питати" }[v] || v) : v === "" || v == null ? "—" : fmtVal(v);
+  : k === "confirm" ? ({ each: "питати щоразу", none: "не питати" }[v] || v) : k === "run_epf" ? (epfLabel[v] || epfLabel.off)
+  : v === "" || v == null ? "—" : fmtVal(v);
 function reqIdentity(b) {
   return `<div class="reqbase"><div class="muted">${b.type === "server" ? "Сервер і база" : "Каталог бази"}</div>
     <div class="reqpath">${b.type === "server" ? `${esc(b.server || "—")} / ${esc(b.ref || "—")}` : esc(b.path || "не вказано")}</div>
@@ -441,7 +457,7 @@ function reqChanges(q) {
   const raised = new Set(q.raised || []);
   const rows = Object.keys(q.after).map(k => {
     const same = JSON.stringify(q.before[k]) === JSON.stringify(q.after[k]);
-    if (same && !["copy", "access", "confirm", "config_access", "extensions"].includes(k)) return "";
+    if (same && !["copy", "access", "confirm", "config_access", "extensions", "run_epf"].includes(k)) return "";
     return `<tr class="${raised.has(k) ? "raised" : same ? "same" : ""}"><td>${esc(fieldText[k] || k)}</td><td>${esc(reqVal(k, q.before[k]))}</td>
       <td>${same ? "без змін" : `<b>${esc(reqVal(k, q.after[k]))}</b>${raised.has(k) ? ' <span class="pill err">більше прав</span>' : ""}`}</td></tr>`;
   }).join("");
@@ -458,27 +474,39 @@ function reqCode(q) {
     ${p.messages ? `<pre>${esc(p.messages)}</pre>` : ""}
     ${p.safe_mode === false ? `<div class="errbox">Безпечний режим платформи не ввімкнувся: файли, COM і мережу обмежує лише перевірка коду. Будьте особливо уважні.</div>` : ""}`;
 }
+function reqEpf(q) {
+  const r = q.run || {};
+  return `<table class="reqdiff">
+      <tr><td>Обробка</td><td colspan="2"><b>${esc(r.epf_path || r.epf)}</b></td></tr>
+      <tr><td>SHA-256</td><td colspan="2"><code style="word-break:break-all">${esc(r.sha256)}</code></td></tr>
+      <tr><td>Параметр</td><td colspan="2">${r.param ? `<code>${esc(r.param)}</code>` : "—"}</td></tr>
+      <tr><td>Каталог обміну</td><td colspan="2">${esc(r.exchange_dir)}</td></tr>
+      <tr><td>Режим клієнта</td><td colspan="2">${r.run_mode === "ordinary" ? "звичайний застосунок" : "керований застосунок"}</td></tr></table>
+    <div class="errbox">Обробка виконується з правами користувача 1С і технічно не обмежена каталогом обміну: може читати й писати будь-які файли та змінювати дані копії. Дозволяйте лише обробку, яку ви перевірили, і лише цей файл (хеш вище).</div>`;
+}
 async function pageRequests() {
   const r = await api.requests();
   const reqs = r.requests || [], pend = reqs.filter(x => x.status === "pending");
   badge("reqBadge", pend.length);
   const card = q => {
-    const pending = q.status === "pending", code = q.kind === "code";
+    const pending = q.status === "pending", code = q.kind === "code", epf = q.kind === "epf";
     const st = { pending: ["чекає рішення", "warn"], approved: ["дозволено", "ok"], used: ["дозволено й використано", "ok"], rejected: ["відхилено", "grey"],
                  stale: ["скасовано", "grey"], merged: ["обʼєднано", "grey"] }[q.status] || [q.status, "grey"];
-    const isNew = !code && q.before && !q.before.copy && q.after?.copy;
+    const isNew = !code && !epf && q.before && !q.before.copy && q.after?.copy;
     return `<div class="req ${pending ? "pending" : ""}">
-      <div style="display:flex;justify-content:space-between"><b>${code ? "Зміна даних у базі" : "База"} «${esc(q.base)}»${isNew ? " (нова)" : ""}</b>
+      <div style="display:flex;justify-content:space-between"><b>${code ? "Зміна даних у базі" : epf ? "Запуск обробки в базі" : "База"} «${esc(q.base)}»${isNew ? " (нова)" : ""}</b>
         <span class="pill ${st[1]}">${esc(st[0])}</span></div>
-      <div class="muted">${fmtTs(q.ts)} · запит з чату${code && pending ? ` · діє до ${fmtTime(q.expires)}` : ""}</div>
+      <div class="muted">${fmtTs(q.ts)} · запит з чату${(code || epf) && pending ? ` · діє до ${fmtTime(q.expires)}` : ""}</div>
       ${q.reason ? `<div class="muted">${esc(q.reason)}</div>` : ""}
-      ${q.before ? reqIdentity(code ? q.before : (q.after || q.before)) : ""}
-      ${code ? reqCode(q) : reqChanges(q)}
+      ${q.before ? reqIdentity(code || epf ? q.before : (q.after || q.before)) : ""}
+      ${code ? reqCode(q) : epf ? reqEpf(q) : reqChanges(q)}
       ${pending && isNew ? `<div class="grid2"><div class="field"><label>Користувач 1С</label><input id="u-${q.id}" value="${esc(q.after.user || "")}"></div>
         <div class="field"><label>Пароль (вводите лише ви)</label><input type="password" id="p-${q.id}"></div></div>` : ""}
       ${pending ? `<div class="note" style="margin:8px 0">${code ? "Дозвіл одноразовий: лише для цього коду й цієї бази. Прочитайте весь код перед рішенням."
+          : epf ? (q.run_epf === "allowed" ? "Після дозволу ця версія обробки (цей хеш) запускатиметься в цій базі без питань. Змінений файл знову потребуватиме дозволу."
+                                           : "Дозвіл одноразовий: лише цей запуск цієї обробки з цим параметром.")
           : `Дозволяйте, лише якщо самі просили про це в чаті${isNew ? ", а <b>шлях або сервер та імʼя вище належать саме вашій копії</b>" : ""}.`}</div>
-        <button class="btn primary" onclick="decide('${q.id}',true)">${code ? "Застосувати зміну" : "Дозволити"}</button> <button class="btn" onclick="decide('${q.id}',false)">Відхилити</button>` : ""}
+        <button class="btn primary" onclick="decide('${q.id}',true)">${code ? "Застосувати зміну" : epf ? "Дозволити запуск" : "Дозволити"}</button> <button class="btn" onclick="decide('${q.id}',false)">Відхилити</button>` : ""}
     </div>`;
   };
   return `<h1>Запити асистента</h1>
@@ -497,7 +525,7 @@ async function decide(id, yes) {
 let LOG = [];
 function eventKind(e) {
   if (e.error) return "blocked";
-  if (e.tool === "apply_code") return "change";
+  if (e.tool === "apply_code" || e.tool === "enterprise_run" || e.tool === "enterprise_run_done") return "change";
   if (e.tool === "preview_code") return "preview";
   if (/^(settings_|panel_|project_files)/.test(e.tool || "")) return "settings";
   return "read";
@@ -514,6 +542,8 @@ function eventText(e) {
   if (e.tool === "auto_disconnect") return `${t}: ${e.reason || ""}`;
   if (e.tool === "apply_code") return e.success ? `${t}: застосовано` : t;
   if (e.tool === "panel_request") return `${t}: ${e.approved ? "дозволено" : "відхилено"}`;
+  if (e.tool === "enterprise_run") return e.waiting ? `${t}: ${e.epf}, чекає дозволу в Пульті` : `${t}: ${e.epf}${e.param ? " · " + e.param : ""}`;
+  if (e.tool === "enterprise_run_done") return `${t}: ${e.epf}, ${({ done: "успішно", error: "з помилкою", timeout: "перевищено час, процес завершено" })[e.result] || e.result}, файлів ${e.files ?? 0}`;
   if (e.requested && Object.keys(e.requested).length) return `${t} (частина змін чекає підтвердження)`;
   return t;
 }

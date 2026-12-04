@@ -72,14 +72,15 @@ ACCESS = ("read", "data")
 CONFIRM = ("each", "none")
 CONFIG_ACCESS = ("none", "read", "edit", "load")
 APPROACHES = ("config", "extension", "external")
+RUN_EPF = ("off", "each", "allowed")  # запуск зовнішніх обробок у клієнті 1С (enterprise_run)
 
 REG_FIELDS = ("name", "type", "path", "server", "ref", "user", "password", "v8path")
-PROF_FIELDS = ("copy", "access", "confirm", "config_access", "extensions", "note", "rules")
+PROF_FIELDS = ("copy", "access", "confirm", "config_access", "extensions", "run_epf", "exchange_dir", "note", "rules")
 DEV_FIELDS = ("project_dir", "approach", "prefix", "marker_begin", "marker_end", "checks", "commit_before")
 CONN_FIELDS = ("type", "path", "server", "ref")  # зміна будь-якого = інша база → потрібне підтвердження
 
 DEFAULT_PROFILE = {"copy": False, "access": "read", "confirm": "each", "config_access": "read", "extensions": False,
-                   "note": "", "rules": "", "dev": {}}
+                   "run_epf": "off", "exchange_dir": "", "note": "", "rules": "", "dev": {}}
 DEFAULT_DEV = {"project_dir": "", "approach": "config", "prefix": "", "marker_begin": "", "marker_end": "",
                "checks": {"bsl_ls": True, "syntax": True, "tests": False}, "commit_before": True}
 
@@ -411,6 +412,12 @@ def classify(cfg: dict, reg: dict, bid: str, changes: dict) -> tuple[dict, dict,
         elif k == "extensions":
             r = v is True
             if r: why.append("встановлювати розширення й обробки в базу")
+        elif k == "run_epf":
+            r = _rank(RUN_EPF, v) > _rank(RUN_EPF, old)
+            if r: why.append("запускати зовнішні обробки в клієнті 1С" + (" без підтвердження кожного запуску" if v == "allowed" else ""))
+        elif k == "exchange_dir":
+            r = bool(v)  # каталог, куди обробки пишуть файли, задає лише людина
+            if r: why.append(f"каталог обміну для обробок «{v}»")
         elif k in CONN_FIELDS and exists and cur.get("copy"):
             r = True
             why.append(f"змінити {k} уже підтвердженої копії")
@@ -426,13 +433,16 @@ def classify(cfg: dict, reg: dict, bid: str, changes: dict) -> tuple[dict, dict,
 def validate(changes: dict, bid: str | None = None) -> None:
     if bid is not None and not re.fullmatch(r"[a-z0-9_-]{2,40}", bid):
         raise ConfigError("коротке імʼя бази: від 2 до 40 символів, латиниця в нижньому регістрі, цифри, «-», «_»")
-    checks = {"access": ACCESS, "confirm": CONFIRM, "config_access": CONFIG_ACCESS, "approach": APPROACHES, "type": ("file", "server")}
+    checks = {"access": ACCESS, "confirm": CONFIRM, "config_access": CONFIG_ACCESS, "approach": APPROACHES,
+              "type": ("file", "server"), "run_epf": RUN_EPF}
     for k, allowed in checks.items():
         if k in changes and changes[k] not in allowed:
             raise ConfigError(f"«{k}» має бути одним із: {', '.join(allowed)}")
     for k in ("copy", "extensions", "commit_before"):
         if k in changes and not isinstance(changes[k], bool):
             raise ConfigError(f"«{k}» має бути true або false")
+    if changes.get("exchange_dir") and not Path(str(changes["exchange_dir"])).is_absolute():
+        raise ConfigError("«exchange_dir» має бути повним шляхом до каталогу, наприклад D:\\Обмін\\KD")
     if "checks" in changes and not isinstance(changes["checks"], dict):
         raise ConfigError("«checks» має бути обʼєктом {\"bsl_ls\": true, \"syntax\": true, \"tests\": false}")
 
@@ -460,6 +470,8 @@ def apply(cfg: dict, reg: dict, bid: str, changes: dict) -> None:
         cfg["servers"].append(changes["server"])
     if prof.get("access") != "data":
         prof["confirm"] = "each"
+    if prof.get("run_epf") != "allowed":
+        prof.pop("epf_trusted", None)  # дозволи «без підтвердження» не повертаються самі після вимкнення
     if entry.get("type") == "server":
         entry.pop("path", None)
     else:
@@ -477,7 +489,7 @@ def remove(cfg: dict, bid: str) -> bool:
 # Схвалити можна лише те, що показано: якщо база відтоді змінилася, запит скасовується (stale).
 
 GUARD_FIELDS = ("type", "path", "server", "ref", "user", "v8path",
-                "copy", "access", "confirm", "config_access", "extensions")
+                "copy", "access", "confirm", "config_access", "extensions", "run_epf", "exchange_dir")
 IDENTITY_FIELDS = ("type", "path", "server", "ref", "user", "v8path")
 STALE_TEXT = "налаштування бази змінилися після створення запиту"
 
@@ -535,6 +547,10 @@ def raised_rights(before: dict, after: dict) -> list[str]:
         res.append("confirm")
     if after.get("extensions") and not before.get("extensions"):
         res.append("extensions")
+    if _rank(RUN_EPF, after.get("run_epf")) > _rank(RUN_EPF, before.get("run_epf")):
+        res.append("run_epf")
+    if after.get("exchange_dir") and after.get("exchange_dir") != before.get("exchange_dir"):
+        res.append("exchange_dir")
     return res
 
 
@@ -557,7 +573,7 @@ def refresh_requests(cfg: dict, path: Path, reg: dict) -> list[dict]:
     reqs = load_requests(cfg, path)
     changed = False
     for r in reqs:
-        if r["status"] in ("pending", "approved") and (r["status"] == "pending" or r.get("kind") == "code"):
+        if r["status"] in ("pending", "approved") and (r["status"] == "pending" or r.get("kind") in ("code", "epf")):
             why = stale_reason(cfg, reg, r)
             if why:
                 _close(r, "stale", why)
@@ -629,6 +645,93 @@ def consume_code_request(req_id: str, base: str, change_id: str, code: str) -> N
         _save_requests(cfg, path, reqs)
 
 
+# ───────────────────────────── запуск зовнішніх обробок (enterprise_run) ─────────────────────────────
+
+EPF_REJECT_HOLD = 30 * 60  # після відмови той самий запуск не просимо знову пів години
+
+
+def file_sha256(f: Path) -> str:
+    h = hashlib.sha256()
+    with open(f, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def epf_identity(cfg: dict, reg: dict, bid: str) -> str:
+    """Відбиток бази й каталогу обміну: довіра до обробки діє лише для них."""
+    snap = snapshot(cfg, reg, bid)
+    return hashlib.sha256(json.dumps([snap.get(k) for k in (*IDENTITY_FIELDS, "exchange_dir")],
+                                     ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def epf_trusted(cfg: dict, reg: dict, bid: str, epf: str, sha: str) -> bool:
+    """Режим allowed: цю обробку з цим хешем людина вже дозволила для цієї бази й цього каталогу обміну."""
+    prof = cfg["bases"].get(bid) or {}
+    if prof.get("run_epf") != "allowed":
+        return False
+    ident = epf_identity(cfg, reg, bid)
+    return any(t.get("epf", "").lower() == epf.lower() and t.get("sha256") == sha and t.get("ident") == ident
+               for t in prof.get("epf_trusted") or [])
+
+
+def _epf_key(base: str, epf: str, sha: str, param: str) -> str:
+    return hashlib.sha256(json.dumps([base, epf.lower(), sha, param], ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def add_epf_request(cfg: dict, path: Path, reg: dict, base: str, run: dict) -> dict:
+    """Запит на запуск обробки. run: epf (відносно <project_dir>/epf), epf_path, sha256, param, exchange_dir,
+    run_mode, expires. Той самий запуск (база, обробка, хеш, параметр) — той самий запит. Викликати всередині locked()."""
+    reqs = refresh_requests(cfg, path, reg)
+    key = _epf_key(base, run["epf"], run["sha256"], run["param"])
+    for r in reversed(reqs):
+        if r.get("kind") == "epf" and r.get("epf_key") == key:
+            if r["status"] in ("pending", "approved"):
+                return r
+            if r["status"] == "rejected" and r.get("resolved", "") > (
+                    dt.datetime.now() - dt.timedelta(seconds=EPF_REJECT_HOLD)).isoformat(timespec="seconds"):
+                return r
+            break
+    req = {"id": uuid.uuid4().hex[:8], "kind": "epf", "ts": _now(), "base": base, "changes": {},
+           "why": ["запустити зовнішню обробку в клієнті 1С"], "source": "chat", "status": "pending",
+           "expires": run["expires"], "epf_key": key, "run": run, "run_epf": (cfg["bases"].get(base) or {}).get("run_epf", "off"),
+           "before": snapshot(cfg, reg, base)}
+    reqs.append(req)
+    _save_requests(cfg, path, reqs)
+    return req
+
+
+def epf_request_state(req_id: str) -> tuple[str, str]:
+    return code_request_state(req_id)
+
+
+def consume_epf_request(req_id: str, base: str, epf: str, sha: str, param: str) -> None:
+    """Одноразово використати дозвіл: лише цей запуск цієї обробки з цим хешем і параметром."""
+    with locked():
+        cfg, path = load()
+        reqs = refresh_requests(cfg, path, load_registry(cfg, path))
+        req = next((r for r in reqs if r["id"] == req_id), None)
+        if (not req or req.get("kind") != "epf" or req["status"] != "approved" or req["base"] != base
+                or req.get("epf_key") != _epf_key(base, epf, sha, param)):
+            raise ConfigError("немає чинного дозволу саме цього запуску" + (f" ({req['reason']})" if req and req.get("reason") else ""))
+        req.update(status="used", used=_now())
+        _save_requests(cfg, path, reqs)
+
+
+def _approve_epf(cfg: dict, reg: dict, req: dict) -> None:
+    """Перед дозволом: файл обробки той самий, що в запиті. У режимі allowed — запамʼятати хеш як довірений."""
+    run = req["run"]
+    f = Path(run["epf_path"])
+    if not f.exists() or file_sha256(f) != run["sha256"]:
+        raise ConfigError("файл обробки змінився або зник після запиту, тому запуск не дозволено")
+    prof = cfg["bases"].get(req["base"]) or {}
+    if prof.get("run_epf") == "allowed":
+        trusted = [t for t in prof.get("epf_trusted") or [] if t.get("epf", "").lower() != run["epf"].lower()]
+        trusted.append({"epf": run["epf"], "sha256": run["sha256"], "ident": epf_identity(cfg, reg, req["base"]), "ts": _now()})
+        prof["epf_trusted"] = trusted[-50:]
+        req["trusted"] = True
+
+
 def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> dict:
     """Викликає лише Пульт (дія людини). extra — те, що людина ввела сама (пароль, користувач)."""
     with locked():
@@ -643,7 +746,15 @@ def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> di
             _close(req, "stale", "код у запиті змінено")
             _save_requests(cfg, path, reqs)
             raise ConfigError("код у запиті змінено, тому нічого не застосовано")
-        if approve and req.get("kind") != "code":
+        if approve and req.get("kind") == "epf":
+            try:
+                _approve_epf(cfg, reg, req)
+            except ConfigError as e:
+                _close(req, "stale", str(e))
+                _save_requests(cfg, path, reqs)
+                raise
+            save(cfg, path)
+        if approve and req.get("kind") not in ("code", "epf"):
             apply(cfg, reg, req["base"], {**req["changes"], **(extra or {})})
             save_registry(cfg, path, reg)
             save(cfg, path)
@@ -653,7 +764,9 @@ def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> di
         refresh_requests(cfg, path, reg)
     append_journal({"tool": "panel_request", "base": req["base"], "request": req_id, "kind": req.get("kind", "settings"),
                     "approved": approve, "changes": {k: v for k, v in req["changes"].items() if k != "password"},
-                    **({"change_id": req["change_id"], "code_sha256": req["code_sha256"]} if req.get("kind") == "code" else {})})
+                    **({"change_id": req["change_id"], "code_sha256": req["code_sha256"]} if req.get("kind") == "code" else {}),
+                    **({"epf": req["run"]["epf"], "epf_sha256": req["run"]["sha256"], "param": req["run"]["param"],
+                        "trusted": bool(req.get("trusted"))} if req.get("kind") == "epf" else {})})
     return req
 
 

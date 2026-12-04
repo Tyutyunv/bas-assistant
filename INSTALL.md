@@ -40,6 +40,8 @@
 - `settings_update_base`, `settings_remove_base`, `settings_project_files`, `project_info`, `open_panel`;
 - `designer_dump`, `designer_check`, `designer_load`, `designer_status` вивантажують конфігурацію в XML, перевіряють синтаксис
   і завантажують зміни в копію. Пароль бази Міст підставляє сам: **не проси його в користувача й не запускай `1cv8` напряму**;
+- `enterprise_run(base, epf, param)` запускає зовнішню обробку з `<project_dir>\epf` у клієнті 1С на копії, `enterprise_status(job)` показує її стан.
+  Працює, лише якщо людина ввімкнула в Пульті «Запуск обробок у клієнті 1С» і задала каталог обміну;
 - `testrunner_setup(base)` перемикає тест-ранер YaXUnit (`yaxunit-runner`) на базу. Після цього перезапусти сесію агента.
 
 Правила:

@@ -342,6 +342,160 @@ class Jobs(unittest.TestCase):
         self.assertEqual(len({b._stamp() for _ in range(500)}), 500)
 
 
+PW = "S3cr3t-pw!"
+FAKE_1C = '''import sys, time
+from pathlib import Path
+_, log, xdir, param = sys.argv[1].split("|", 3)
+if param == "hang":
+    time.sleep(300)
+Path(xdir, "out.txt").write_text(param, encoding="utf-8")
+Path(log).write_text("OK " + param + " " + sys.argv[2], encoding="utf-8")  # ніби платформа вивела пароль
+'''
+
+
+class EnterpriseRun(unittest.TestCase):
+    """enterprise_run без 1С: замість платформи — підставний процес Python."""
+
+    def setUp(self):
+        self.v8 = TMP / "fakev8"
+        self.v8.mkdir(exist_ok=True)
+        (self.v8 / "1cv8.exe").write_bytes(b"")
+        self.proj, self.xdir = TMP / "eproj", TMP / "xch"
+        shutil.rmtree(self.proj, ignore_errors=True)
+        shutil.rmtree(self.xdir, ignore_errors=True)
+        (self.proj / "epf").mkdir(parents=True)
+        (self.proj / "epf" / "t.epf").write_bytes(b"v1")
+        self.fake = TMP / "fake1c.py"
+        self.fake.write_text(FAKE_1C, encoding="utf-8")
+        self.base()
+        self.old_cmd = b._enterprise_cmd
+        b._enterprise_cmd = lambda db, epf, cparam, mode, out: (
+            f'"{sys.executable}" "{self.fake}" "{cparam}" {db.get("password", "")}')
+        for k in [k for k, j in b._jobs.items() if j["kind"] == "enterprise"]:
+            b._jobs.pop(k)
+
+    def tearDown(self):
+        b._enterprise_cmd = self.old_cmd
+
+    def base(self, **prof):
+        p = {"copy": True, "run_epf": "each", "exchange_dir": str(self.xdir), "dev": {"project_dir": str(self.proj)}}
+        p.update(prof)
+        reset({"tst": p}, [{"id": "tst", "type": "file", "path": str(TMP / "none"), "v8path": str(self.v8),
+                            "user": "Адмін", "password": PW}])
+
+    def call(self, param="x", epf="t.epf", **kw):
+        return run(b.enterprise_run("tst", epf, param, mode="managed", **{"wait": 0, **kw}))
+
+    def approved_run(self, param="x", **kw):
+        r = self.call(param)
+        self.assertTrue(r.get("needs_approval"), r)
+        bc.resolve_request(r["request"], True)
+        return self.call(param, wait=60, **kw)
+
+    def test_off_refuses_without_request(self):
+        self.base(run_epf="off")
+        self.assertIn("run_epf", self.call()["error"])
+        self.assertEqual(reqs(), [])
+
+    def test_not_copy_refuses(self):
+        self.base(copy=False)
+        self.assertIn("error", self.call())
+        self.assertEqual(reqs(), [])
+
+    def test_no_exchange_dir_refuses(self):
+        self.base(exchange_dir="")
+        self.assertIn("exchange_dir", self.call()["error"])
+
+    def test_epf_only_from_project_epf_dir(self):
+        (self.proj / "evil.epf").write_bytes(b"x")
+        (self.proj / "epf" / "t.txt").write_bytes(b"x")
+        for bad in (r"..\evil.epf", str(self.proj / "evil.epf"), "t.txt", "missing.epf"):
+            r = self.call(epf=bad)
+            self.assertIn("error", r, bad)
+        self.assertEqual(reqs(), [])
+
+    def test_param_is_checked(self):
+        for bad in ('a"b', "a\nb", "x" * (b.EPF_PARAM_LIMIT + 1)):
+            self.assertIn("error", self.call(bad))
+        self.assertEqual(reqs(), [])
+
+    def test_each_asks_before_every_run(self):
+        r = self.approved_run("p 1")
+        self.assertEqual(r["state"], "done", r)
+        self.assertEqual(r["files"], ["out.txt"])
+        self.assertTrue(self.call("p 1").get("needs_approval"))  # дозвіл одноразовий
+
+    def test_rejected_run_is_not_started(self):
+        r = self.call()
+        bc.resolve_request(r["request"], False)
+        self.assertIn("відхилила", self.call()["error"])
+        self.assertFalse((self.xdir / "out.txt").exists())
+
+    def test_allowed_asks_again_after_hash_change(self):
+        self.base(run_epf="allowed")
+        self.assertEqual(self.approved_run()["state"], "done")
+        self.assertEqual(self.call(wait=60)["state"], "done")  # та сама версія — без питань
+        (self.proj / "epf" / "t.epf").write_bytes(b"v2")
+        self.assertTrue(self.call().get("needs_approval"))
+
+    def test_trust_is_dropped_when_exchange_dir_changes(self):
+        self.base(run_epf="allowed")
+        self.approved_run()
+        edit(lambda cfg, reg: cfg["bases"]["tst"].update(exchange_dir=str(TMP / "other")))
+        self.assertTrue(self.call().get("needs_approval"))
+
+    def test_file_changed_before_approval(self):
+        rid = self.call()["request"]
+        (self.proj / "epf" / "t.epf").write_bytes(b"v2")
+        with self.assertRaises(bc.ConfigError):
+            bc.resolve_request(rid, True)
+        self.assertEqual(reqs()[0]["status"], "stale")
+
+    def test_agent_cannot_enable_or_widen(self):
+        self.base(run_epf="off", exchange_dir="")
+        run(b.settings_update_base("tst", {"run_epf": "allowed", "exchange_dir": str(TMP / "x2")}))
+        self.assertEqual(len(reqs("pending")), 1)
+        self.assertEqual((view("tst")["run_epf"], view("tst")["exchange_dir"]), ("off", ""))
+        self.base(run_epf="allowed")
+        res = run(b.settings_update_base("tst", {"epf_trusted": [{"epf": "t.epf", "sha256": "0"}]}))
+        cfg, _ = bc.load()
+        self.assertNotIn("epf_trusted", cfg["bases"]["tst"], res)
+
+    def test_password_not_in_job_journal_or_requests(self):
+        r = self.approved_run()
+        self.assertEqual(r["state"], "done", r)
+        self.assertIn("***", r["log"])
+        cfg, path = bc.load()
+        for f in (bc.journal_file(cfg, path), *(f for f in Path(path).parent.glob("*.json*") if f.name != "bases.json")):  # у реєстрі пароль і має бути
+            self.assertNotIn(PW, f.read_text(encoding="utf-8"), f)
+        self.assertNotIn(PW, json.dumps(r, ensure_ascii=False))
+
+    def test_timeout_kills_only_own_process(self):
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        try:
+            t = time.time()
+            r = self.approved_run("hang", timeout=10)
+            self.assertEqual(r["state"], "timeout", r)
+            self.assertLess(time.time() - t, 60)
+            self.assertIsNone(other.poll())  # чужий процес живий
+        finally:
+            other.kill()
+            other.wait()
+
+    def test_one_operation_per_base(self):
+        b._jobs["busy"] = {"job": "busy", "base": "tst", "kind": "dump", "state": "running"}
+        try:
+            self.assertIn("ще виконується", self.call()["error"])
+        finally:
+            b._jobs.pop("busy")
+
+    def test_command_line_keeps_param_whole(self):
+        db = {"exe": r"C:\1C\bin\1cv8.exe", "type": "file", "path": r"D:\Копії\Тест", "user": "Адмін", "password": PW}
+        cmd = self.old_cmd(db, Path(r"D:\p\epf\t.epf"), r"BAS|D:\l.log|D:\Обмін KD|a b", "managed", Path(r"D:\o.log"))
+        self.assertIn(r'/C "BAS|D:\l.log|D:\Обмін KD|a b"', cmd)
+        self.assertIn("/RunModeManagedApplication", cmd)
+
+
 SET = 'ХранилищеОбщихНастроек.Сохранить("bas", "key", "%s");\n'
 GET = 'Результат = ХранилищеОбщихНастроек.Загрузить("bas", "key");'
 

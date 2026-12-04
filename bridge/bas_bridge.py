@@ -774,8 +774,13 @@ async def project_info(base: str) -> dict:
         cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
         v = bc.base_view(cfg, bc.load_registry(cfg, path), base)
         res = {k: v[k] for k in ("id", "name", "note", "type", "access", "confirm", "config_access", "extensions",
-                                 "project_dir", "approach", "prefix", "marker_begin", "marker_end", "checks", "commit_before", "rules", "info")}
+                                 "run_epf", "exchange_dir", "project_dir", "approach", "prefix", "marker_begin", "marker_end", "checks", "commit_before", "rules", "info")}
         res["config_access_meaning"] = CONFIG_ACCESS_TEXT.get(v["config_access"], "")
+        res["run_epf_meaning"] = {
+            "off": "запуск зовнішніх обробок у клієнті 1С вимкнено",
+            "each": "enterprise_run: обробки з <project_dir>\\epf, кожен запуск дозволяє людина в Пульті",
+            "allowed": "enterprise_run: обробки з <project_dir>\\epf; людина підтверджує лише нову або змінену обробку",
+        }.get(v.get("run_epf") or "off", "")
         res["approach_meaning"] = APPROACH_TEXT.get(v["approach"], "")
         res["platform_bin"] = db.get("v8path", "")
         res["xml_dump"] = str(Path(v["project_dir"]) / "src" / "cf") if v["project_dir"] else ""
@@ -898,7 +903,8 @@ async def settings_get() -> dict:
 async def settings_add_base(base: str, fields: dict) -> dict:
     """Додати базу (копію) до асистента з чату. base: коротке імʼя латиницею (demo-upp).
     fields: name, type ("file" → path | "server" → server + ref), user, note, rules, access, config_access,
-    project_dir, approach, prefix, marker_begin, marker_end, checks, commit_before.
+    project_dir, approach, prefix, marker_begin, marker_end, checks, commit_before,
+    run_epf ("off" | "each" | "allowed": запуск обробок у клієнті 1С), exchange_dir (каталог обміну для обробок).
     Пароль НЕ передавайте, його введе людина в Пульті. Підтвердження «це копія» та розширення прав
     людина робить у Пульті: інструмент відкриє його сам. Якщо база вже є в реєстрі підключень
     (settings_get → registry_only), достатньо base і полів доступу."""
@@ -912,7 +918,8 @@ async def settings_add_base(base: str, fields: dict) -> dict:
 async def settings_update_base(base: str, fields: dict) -> dict:
     """Змінити налаштування бази з чату (ті самі поля, що в settings_add_base). Безпечні зміни
     (назва, примітка, правила, робоча папка, префікс/маркери, перевірки, зменшення прав)
-    застосовуються одразу. Розширення прав і зміну шляху/сервера копії підтверджує людина в Пульті."""
+    застосовуються одразу. Розширення прав і зміну шляху/сервера копії підтверджує людина в Пульті
+    (зокрема ввімкнення run_epf і каталог обміну exchange_dir)."""
     try:
         return _change(base, fields or {}, False)
     except Exception as e:  # noqa: BLE001
@@ -1127,6 +1134,14 @@ def _summarize_check(job: dict, text: str, ok: bool, baseline: str, bfile: Path)
         job["result"] = "помилок не виявлено"
 
 
+def _ensure_idle(base: str) -> None:
+    """Конфігуратор і запуск обробки в одній базі — по одному: інакше блокування або зіпсований результат."""
+    busy = next((j for j in _jobs.values() if j["base"] == base and j["state"] == "running"), None)
+    if busy:
+        raise BridgeError(f"у базі '{base}' ще виконується {busy['kind']} ({busy['job']}). "
+                          f"Дочекайтеся кінця: designer_status / enterprise_status(\"{busy['job']}\")")
+
+
 def _stamp() -> str:
     return f"{dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:12]}"  # унікально й для запусків в одну секунду
 
@@ -1136,6 +1151,7 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
     """Операція Конфігуратора у фоні. check: для kind="check" (або після успішного завантаження) —
     {"ops": [...], "baseline": "compare|save|ignore"}: журнал перевірки зводиться до списку помилок."""
     import subprocess
+    _ensure_idle(base)
     jid = f"{kind}-{base}-{_stamp()}"
     log = logs / f"{jid}.log"
     job = {"job": jid, "base": base, "kind": kind, "state": "running",
@@ -1188,7 +1204,11 @@ async def _designer_wait(job: dict, wait: int) -> dict:
         await asyncio.sleep(1)
     res = dict(job)
     if res["state"] == "running":
-        res["hint"] = f"Ще виконується. Перевіряйте designer_status(\"{job['job']}\") раз на хвилину."
+        if job["kind"] == "enterprise":
+            res["hint"] = (f"Ще виконується. Перевіряйте enterprise_status(\"{job['job']}\") раз на хвилину. "
+                           + UNSAFE_WARNING_HINT)
+        else:
+            res["hint"] = f"Ще виконується. Перевіряйте designer_status(\"{job['job']}\") раз на хвилину."
     return res
 
 
@@ -1378,6 +1398,234 @@ async def designer_status(job: str = "", wait: int = 60) -> dict:
     j = _jobs.get(job)
     if not j:
         return {"error": f"операції '{job}' немає (Міст міг перезапуститися). Запустіть її знову"}
+    return await _designer_wait(j, wait)
+
+
+# ───────────────────────────── запуск обробки в клієнті 1С ─────────────────────────────
+# Для того, що можна зробити лише на клієнті з файлами (Конвертація даних, вивантаження правил тощо).
+# Код тут не перевіряється й не відкочується: захист — копія, обробка лише з <project_dir>\epf,
+# людина бачить хеш обробки й параметр і дозволяє запуск у Пульті, усе пишеться в журнал.
+
+RUN_MODES = {"ordinary": "/RunModeOrdinaryApplication", "managed": "/RunModeManagedApplication"}
+EPF_PARAM_LIMIT = 2000
+EPF_REQUEST_TTL = 30 * 60
+# Захист від небезпечних дій 1С показує це вікно перед відкриттям зовнішньої обробки. Міст його не вимикає.
+UNSAFE_WARNING_HINT = ("Перед відкриттям обробки 1С показує «Попередження безпеки» («Дозволити відкривати цей файл?») "
+                       "і чекає, доки людина натисне «Так» у вікні 1С. Попросіть користувача натиснути. Щоб вікно не "
+                       "зʼявлялося, адміністратор копії може вимкнути для користувача 1С захист від небезпечних дій "
+                       "(Адміністрування → Користувачі) — це рішення людини, не асистента.")
+
+
+def _epf_file(v: dict, epf: str) -> tuple[Path, str]:
+    """Обробка лише з <project_dir>\\epf (без виходу за межі через «..» чи посилання). Повертає (файл, відносний шлях)."""
+    root = Path(v["project_dir"]) / "epf"
+    if not root.is_dir():
+        raise BridgeError(f"немає каталогу обробок {root}. Покладіть обробку туди")
+    f = Path(epf)
+    f = f if f.is_absolute() else root / f
+    real, real_root = Path(os.path.realpath(f)), Path(os.path.realpath(root))
+    if not real.is_relative_to(real_root):
+        raise BridgeError(f"обробку можна запускати лише з {root}, а не з {f}")
+    if real.suffix.lower() != ".epf":
+        raise BridgeError("запускати можна лише зовнішню обробку .epf")
+    if not real.is_file():
+        raise BridgeError(f"немає файлу {real}")
+    return real, str(real.relative_to(real_root))
+
+
+def _check_epf_param(param: str) -> str:
+    param = str(param or "")
+    if len(param) > EPF_PARAM_LIMIT:
+        raise BridgeError(f"параметр довший за {EPF_PARAM_LIMIT} символів. Великі дані покладіть у файл у каталозі обміну")
+    if re.search(r'["\x00-\x1f]', param):
+        raise BridgeError("у параметрі не можна використовувати лапки \" і керівні символи (перевід рядка тощо)")
+    return param
+
+
+def _dir_state(d: Path, limit: int = 20000) -> dict[str, tuple[int, int]]:
+    out: dict[str, tuple[int, int]] = {}
+    for root, _dirs, files in os.walk(d):
+        for name in files:
+            f = Path(root) / name
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            out[str(f.relative_to(d))] = (st.st_mtime_ns, st.st_size)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _enterprise_cmd(db: dict, epf: Path, cparam: str, mode: str, out_log: Path) -> str:
+    """Командний рядок рядком: значення /C беремо в лапки самі (лапок у ньому немає), решту — як завжди."""
+    import subprocess
+    conn = ["/S", f'{db["server"]}\\{db["ref"]}'] if db.get("type") == "server" else ["/F", db["path"]]
+    auth = (["/N", db["user"]] if db.get("user") else []) + (["/P", db["password"]] if db.get("password") else [])
+    head = subprocess.list2cmdline([db["exe"], "ENTERPRISE", *conn, *auth, RUN_MODES[mode], "/Execute", str(epf)])
+    tail = subprocess.list2cmdline(["/Out", str(out_log), "/DisableStartupDialogs", "/DisableStartupMessages"])
+    return f'{head} /C "{cparam}" {tail}'
+
+
+def _kill_tree(pid: int) -> None:
+    """Завершити лише запущений Мостом процес і його дочірні — інші вікна 1С не чіпаємо."""
+    import subprocess
+    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
+
+
+def _enterprise_start(base: str, db: dict, logs: Path, run: dict, timeout: int, approval: str) -> dict:
+    import subprocess
+    _ensure_idle(base)
+    jid = f"enterprise-{base}-{_stamp()}"
+    log, out_log = logs / f"{jid}.log", logs / f"{jid}.platform.log"
+    xdir = Path(run["exchange_dir"])
+    xdir.mkdir(parents=True, exist_ok=True)
+    job = {"job": jid, "base": base, "kind": "enterprise", "state": "running",
+           "started": dt.datetime.now().isoformat(timespec="seconds"), "epf": run["epf"], "sha256": run["sha256"],
+           "param": run["param"], "mode": run["run_mode"], "exchange_dir": str(xdir), "log_file": str(log),
+           "timeout": timeout}
+    _jobs[jid] = job
+    cparam = f"BAS|{log}|{xdir}|{run['param']}"
+    cmd = _enterprise_cmd(db, Path(run["epf_path"]), cparam, run["run_mode"], out_log)
+    secret = db.get("password") or ""
+    before = _dir_state(xdir)
+    audit({"tool": "enterprise_run", "base": base, "job": jid, "epf": run["epf"], "sha256": run["sha256"],
+           "param": run["param"], "exchange_dir": str(xdir), "mode": run["run_mode"], "approval": approval})
+
+    def tail(f: Path, n: int) -> str:
+        text = _read_log(f)
+        return (text.replace(secret, "***") if secret else text)[-n:]
+
+    def run_it():
+        t0 = time.time()
+        state, code = "error", None
+        try:
+            proc = subprocess.Popen(cmd, creationflags=0x08000000)
+            job["pid"] = proc.pid
+            try:
+                code = proc.wait(timeout=timeout)
+                state = "done" if code == 0 else "error"
+            except subprocess.TimeoutExpired:
+                _kill_tree(proc.pid)
+                try:
+                    code = proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    code = None
+                state = "timeout"
+        except Exception as e:  # noqa: BLE001
+            job["error"] = str(e).replace(secret, "***") if secret else str(e)
+        after = _dir_state(xdir)
+        changed = sorted(k for k, v in after.items() if before.get(k) != v)
+        job.update(exit_code=code, log=tail(log, 3000), platform_log=tail(out_log, 1500),
+                   files=changed[:200], files_more=max(0, len(changed) - 200), seconds=round(time.time() - t0))
+        if state == "timeout":
+            job["hint"] = (f"1С не завершилася за {timeout} с, Міст завершив лише свій процес. Обробка має сама викликати "
+                           "ЗавершитьРаботуСистемы(Ложь). Якщо лог порожній, 1С, найімовірніше, чекала на діалог: "
+                           + UNSAFE_WARNING_HINT)
+        job.pop("pid", None)
+        job["state"] = state
+        audit({"tool": "enterprise_run_done", "base": base, "job": jid, "epf": run["epf"], "sha256": run["sha256"],
+               "result": state, "exit_code": code, "seconds": job["seconds"], "files": len(changed)})
+
+    threading.Thread(target=run_it, daemon=True).start()
+    return job
+
+
+def _ask_epf_approval(base: str, run: dict) -> tuple[str, bool]:
+    with bc.locked():
+        cfg, path, reg = _settings_ctx()
+        known = {r["id"] for r in bc.load_requests(cfg, path)}
+        req = bc.add_epf_request(cfg, path, reg, base, run)
+        return req["id"], req["id"] not in known
+
+
+@mcp.tool()
+async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto", timeout: int = 600,
+                         wait: int = 100) -> dict:
+    """Запустити зовнішню обробку в клієнті 1С:Підприємство на КОПІЇ (1cv8 ENTERPRISE /Execute). Для дій, які
+    можливі лише на клієнті й з файлами: Конвертація даних 2.1, вивантаження/завантаження правил обміну тощо.
+    Для зміни даних кодом використовуйте preview_code/apply_code, а не цей інструмент.
+    Умови: у базі run_epf = each або allowed і заданий exchange_dir (обидва вмикає лише людина в Пульті;
+    settings_update_base лише створить запит). Обробка лише з <project_dir>\\epf.
+    run_epf = each: перед КОЖНИМ запуском людина бачить у Пульті базу, обробку з SHA-256 і параметр і натискає
+    «Дозволити». allowed: повторне підтвердження потрібне, лише якщо змінився файл обробки (хеш).
+    Якщо у відповіді needs_approval, попросіть користувача дозволити запуск у Пульті й викличте enterprise_run
+    ще раз з тими самими аргументами.
+    epf: шлях відносно <project_dir>\\epf. param: рядок для обробки (без лапок і переводів рядка, до 2000 символів).
+    Обробка отримує ПараметрЗапуска = "BAS|<лог-файл>|<каталог обміну>|<param>": пише результат і помилки в лог-файл
+    і САМА завершує 1С (ЗавершитьРаботуСистемы(Ложь)). Шаблон — у скілі bas-change.
+    mode: auto (за основним режимом бази) | ordinary | managed. timeout: секунд до примусового завершення
+    (Міст завершує лише свій процес). wait: скільки секунд чекати дозволу й результату (далі enterprise_status).
+    Повертає state, exit_code, хвіст логу обробки (log) і платформи (platform_log), files — нові й змінені файли
+    в каталозі обміну. Пароль бази Міст підставляє сам: не просіть його.
+    1С може спершу показати «Попередження безпеки» для зовнішньої обробки: «Так» натискає людина у вікні 1С."""
+    try:
+        v, db, logs = _designer_ctx(base, "none")
+        level = db.get("run_epf", "off")
+        if level not in ("each", "allowed"):
+            raise BridgeError(f"для бази '{base}' запуск обробок вимкнено (run_epf = off). Увімкнути може лише людина: "
+                              f"settings_update_base(\"{base}\", {{\"run_epf\": \"each\"}}) створить запит у Пульті")
+        if not db.get("exchange_dir"):
+            raise BridgeError(f"для бази '{base}' не задано каталог обміну (exchange_dir). Його задає людина в Пульті: "
+                              "база → Налаштувати → Доступ")
+        if mode not in ("auto", *RUN_MODES):
+            raise BridgeError("mode: auto | ordinary | managed")
+        timeout = max(10, min(int(timeout), 4 * 3600))
+        param = _check_epf_param(param)
+        f, rel = _epf_file(v, epf)
+        sha = await asyncio.to_thread(bc.file_sha256, f)
+        _ensure_idle(base)
+        if mode == "auto":
+            kind = await _run(_forms_kind, base, db, v)
+            mode = "ordinary" if kind == "звичайні" else "managed"
+        run = {"epf": rel, "epf_path": str(f), "sha256": sha, "param": param, "exchange_dir": str(Path(db["exchange_dir"])),
+               "run_mode": mode,
+               "expires": dt.datetime.fromtimestamp(time.time() + EPF_REQUEST_TTL).isoformat(timespec="seconds")}
+        cfg, path, reg = await asyncio.to_thread(_settings_ctx)
+        approval = "allowed" if await asyncio.to_thread(bc.epf_trusted, cfg, reg, base, rel, sha) else ""
+        end = time.monotonic() + max(0, min(int(wait), 600))
+        if not approval:
+            rid, created = await asyncio.to_thread(_ask_epf_approval, base, run)
+            if created:
+                _open_panel("requests")
+            state, reason = await asyncio.to_thread(bc.epf_request_state, rid)
+            while state == "pending" and time.monotonic() < end:
+                await asyncio.sleep(1)
+                state, reason = await asyncio.to_thread(bc.epf_request_state, rid)
+            if state == "pending":
+                audit({"tool": "enterprise_run", "base": base, "epf": rel, "sha256": sha, "param": param,
+                       "request": rid, "waiting": True})
+                return {"needs_approval": True, "request": rid, "epf": rel, "sha256": sha,
+                        "message": "Запуск ще не дозволено: чекаємо рішення людини в Пульті → «Запити асистента». "
+                                   "Після дозволу викличте enterprise_run ще раз з тими самими аргументами."}
+            if state != "approved":
+                raise BridgeError(("людина відхилила цей запуск у Пульті. Не просіть знову без прохання користувача"
+                                   if state == "rejected" else "запит на запуск уже не чинний" + (f": {reason}" if reason else ""))
+                                  + ". Нічого не запущено")
+            # за час очікування налаштування чи файл могли змінитися
+            v, db, logs = _designer_ctx(base, "none")
+            if db.get("run_epf", "off") not in ("each", "allowed") or str(Path(db.get("exchange_dir") or "")) != run["exchange_dir"]:
+                raise BridgeError("налаштування запуску обробок змінилися, тому нічого не запущено. Повторіть виклик")
+            if await asyncio.to_thread(bc.file_sha256, f) != sha:
+                raise BridgeError("файл обробки змінився після дозволу, тому нічого не запущено. Повторіть виклик")
+            await asyncio.to_thread(bc.consume_epf_request, rid, base, rel, sha, param)
+            approval = f"request {rid}"
+        job = _enterprise_start(base, db, logs, run, timeout, approval)
+        return await _designer_wait(job, max(1, int(end - time.monotonic())))
+    except Exception as e:  # noqa: BLE001
+        audit({"tool": "enterprise_run", "base": base, "epf": epf, "param": str(param)[:500], "error": str(e)})
+        return _err(e)
+
+
+@mcp.tool()
+async def enterprise_status(job: str = "", wait: int = 60) -> dict:
+    """Стан запуску обробки (enterprise_run). Без job повертає список запусків."""
+    if not job:
+        return {"jobs": [{k: j[k] for k in ("job", "base", "state", "started", "epf")}
+                         for j in _jobs.values() if j["kind"] == "enterprise"]}
+    j = _jobs.get(job)
+    if not j or j["kind"] != "enterprise":
+        return {"error": f"запуску '{job}' немає (Міст міг перезапуститися)"}
     return await _designer_wait(j, wait)
 
 

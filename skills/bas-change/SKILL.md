@@ -85,7 +85,10 @@ description: Змінити дані, конфігурацію, розширен
 
 ## 4. Зовнішні обробки й звіти (EPF / ERF)
 
-`/epf-dump` (або `/erf-dump`) → правки → `/epf-validate` → `/epf-build` з `-Context` під потрібний режим (для звичайного застосунку `ThickClientOrdinaryApplication`) → перевірка в копії.
+Через Міст (1С напряму не запускати): `epf_dump(base, "Імʼя.epf")` → XML у `src\epf\<Імʼя>` → правки →
+`epf_check(base, "src\\epf\\<Імʼя>")` → `epf_build(base, "src\\epf\\<Імʼя>")` → файл у `<project_dir>\epf`.
+Режим перевірки (звичайний / керований застосунок) Міст бере з бази, загальні модулі — з `src\cf`, якщо він вивантажений.
+Для правок форм і макетів: `/form-info`, `/form-edit`, `/epf-validate`. Тривала операція: `designer_status(job)`.
 Для звітів СКД: `/skd-info`, `/skd-edit`, `/skd-validate`.
 
 ## 5. Обробки в клієнті 1С (`enterprise_run`)

@@ -448,6 +448,7 @@ class Api:
             if reg_old.name == "bases.json" and reg_old.parent.resolve() == old_data.resolve():
                 bc.write_json(new / "bases.json", bc.read_json(reg_old, {"databases": []}))
                 new_cfg["registry"] = str(new / "bases.json")
+                bc.move_secrets(reg_old, new / "bases.json")
             months: dict[str, list[str]] = {}
             for e in sorted(bc.read_journal(cfg, path, 10**7), key=lambda x: x.get("ts", "")):
                 months.setdefault(e.get("ts", "")[:7] or "unknown", []).append(json.dumps(e, ensure_ascii=False))
@@ -716,6 +717,7 @@ def main() -> None:
     lock = single_instance(page)
     if lock is None:
         return
+    bc.migrate_passwords_safe()
     api = Api(page)
     # Сторінку передаємо вікну напряму, а не адресою файлу: інакше pywebview відкриває локальний порт,
     # а WebView2 після оновлення показує стару сторінку з кешу.

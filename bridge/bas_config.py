@@ -267,14 +267,149 @@ def registry_path(cfg: dict, path: Path) -> Path:
     return Path(cfg.get("registry") or data_dir(cfg, path) / "bases.json")
 
 
+# ───────────────────────────── паролі баз: сховище облікових даних Windows ─────────────────────────────
+# У файлі реєстру (.v8-project.json) пароля немає: його легко прочитати будь-якому агенту чи програмі.
+# Міст і Пульт підставляють пароль у памʼяті після читання реєстру.
+
+SECRET_PREFIX = "BAS-Assistant"
+_secret_store: dict | None = None  # для тестів: словник замість сховища Windows
+
+
+def _secret_scope(reg_file: Path) -> str:
+    return f"{SECRET_PREFIX}:{hashlib.sha256(str(Path(reg_file).resolve()).lower().encode('utf-8')).hexdigest()[:10]}:"
+
+
+def secret_get(target: str) -> str:
+    if _secret_store is not None:
+        return _secret_store.get(target, "")
+    import pywintypes
+    import win32cred
+    try:
+        blob = win32cred.CredRead(target, win32cred.CRED_TYPE_GENERIC)["CredentialBlob"] or b""
+    except pywintypes.error:
+        return ""
+    return blob.decode("utf-16-le") if isinstance(blob, bytes) else str(blob)
+
+
+def secret_set(target: str, value: str, user: str = "") -> None:
+    if _secret_store is not None:
+        _secret_store[target] = value
+        return
+    import win32cred
+    win32cred.CredWrite({"Type": win32cred.CRED_TYPE_GENERIC, "TargetName": target, "UserName": user or "1c",
+                         "CredentialBlob": value, "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
+                         "Comment": "BAS Асистент: пароль копії бази 1С"}, 0)
+
+
+def secret_delete(target: str) -> None:
+    if _secret_store is not None:
+        _secret_store.pop(target, None)
+        return
+    import pywintypes
+    import win32cred
+    try:
+        win32cred.CredDelete(target, win32cred.CRED_TYPE_GENERIC, 0)
+    except pywintypes.error:
+        pass
+
+
+def _secret_targets(scope: str) -> list[str]:
+    if _secret_store is not None:
+        return [t for t in _secret_store if t.startswith(scope)]
+    import pywintypes
+    import win32cred
+    try:
+        return [c["TargetName"] for c in win32cred.CredEnumerate(scope + "*", 0) or []]
+    except pywintypes.error:
+        return []
+
+
 def load_registry(cfg: dict, path: Path) -> dict:
-    reg = read_json(registry_path(cfg, path), None) or {"databases": []}
+    rf = registry_path(cfg, path)
+    reg = read_json(rf, None) or {"databases": []}
     reg.setdefault("databases", [])
+    scope = _secret_scope(rf)
+    for d in reg["databases"]:
+        if not d.get("password") and d.get("id"):
+            pw = secret_get(scope + d["id"])
+            if pw:
+                d["password"] = pw
     return reg
 
 
+def _strip_passwords(data: dict) -> bool:
+    changed = False
+    for d in (data or {}).get("databases") or []:
+        if isinstance(d, dict) and "password" in d:
+            d.pop("password")
+            changed = True
+    return changed
+
+
 def save_registry(cfg: dict, path: Path, reg: dict) -> None:
-    write_json(registry_path(cfg, path), reg, data_dir(cfg, path) / "backups")
+    """Паролі — у сховище Windows, у файл — решта. Пароль бази, якої вже немає в реєстрі, видаляється."""
+    import copy
+    rf = registry_path(cfg, path)
+    scope = _secret_scope(rf)
+    out = copy.deepcopy(reg)
+    ids = set()
+    for d in out["databases"]:
+        ids.add(d.get("id"))
+        pw = d.pop("password", None)
+        if pw:
+            if secret_get(scope + d["id"]) != pw:
+                secret_set(scope + d["id"], pw, d.get("user", ""))
+        elif pw == "":
+            secret_delete(scope + d["id"])
+    for t in _secret_targets(scope):
+        if t[len(scope):] not in ids:
+            secret_delete(t)
+    write_json(rf, out, data_dir(cfg, path) / "backups")
+
+
+def move_secrets(old_reg_file: Path, new_reg_file: Path) -> None:
+    """Реєстр переїхав (каталог даних): паролі переходять разом з ним."""
+    old, new = _secret_scope(old_reg_file), _secret_scope(new_reg_file)
+    if old == new:
+        return
+    for t in _secret_targets(old):
+        secret_set(new + t[len(old):], secret_get(t))  # копіюємо: якщо переїзд не вдасться, старий реєстр працює
+
+
+def migrate_passwords(cfg: dict, path: Path) -> int:
+    """Перенести відкриті паролі з файлу реєстру (і його резервних копій) у сховище Windows.
+    Повертає кількість перенесених паролів. Викликати всередині locked()."""
+    rf = registry_path(cfg, path)
+    raw = read_json(rf, None) or {}
+    n = sum(1 for d in raw.get("databases") or [] if isinstance(d, dict) and d.get("password"))
+    if n:
+        save_registry(cfg, path, load_registry(cfg, path))
+    files = [*(data_dir(cfg, path) / "backups").glob(f"{rf.name}.*.bak"), *rf.parent.glob(f"{rf.name}*.bak")]
+    reg = read_json(rf, None) or {"databases": []}
+    for bid in cfg.get("bases") or {}:  # копії реєстру в робочих папках проєктів (для скілів cc-1c-skills)
+        pd = base_view(cfg, reg, bid).get("project_dir")
+        if pd:
+            files += [Path(pd) / ".v8-project.json", *Path(pd).glob(".v8-project.json*.bak")]
+    for f in files:
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if _strip_passwords(data):
+            f.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return n
+
+
+def migrate_passwords_safe() -> None:
+    """Відкриті паролі з реєстру баз — у сховище Windows (одноразово, мовчки, якщо нічого переносити)."""
+    try:
+        with locked():
+            cfg, path = load(follow_moved(config_path()))
+            n = migrate_passwords(cfg, path)
+        if n:
+            append_journal({"tool": "passwords_moved", "count": n, "registry": str(registry_path(cfg, path))})
+    except Exception as e:  # noqa: BLE001 — запуск не зупиняємо, але сліди лишаємо
+        append_journal({"tool": "passwords_moved", "error": str(e)})
 
 
 def default_v8path(reg: dict) -> str:

@@ -56,8 +56,9 @@ def load_config() -> dict:
 
 
 def registry_bases(cfg: dict) -> dict[str, dict]:
-    """Підключення беремо з реєстру баз (формат .v8-project.json: databases[id, path, user, password, v8path])."""
-    reg = json.loads(Path(cfg["registry"]).read_text(encoding="utf-8-sig"))
+    """Підключення беремо з реєстру баз (формат .v8-project.json: databases[id, path, user, v8path]);
+    пароль — зі сховища облікових даних Windows."""
+    reg = bc.load_registry(cfg, bc.follow_moved(CONFIG_PATH))
     return {d["id"]: d for d in reg.get("databases", [])}
 
 
@@ -343,23 +344,41 @@ def _list_metadata(base: str, db: dict, kind: str, mask: str) -> dict:
     return {"kind": kind, "count": len(out), "items": out}
 
 
-def _attrs(c, col) -> list[dict]:
-    return [{"name": a.Имя, "synonym": a.Синоним, "type": c.String(a.Тип)} for a in _items(col)]
+TYPE_LIST_MAX = 5  # довший складений тип показуємо коротко, повний — на запит (full_types)
 
 
-def _describe(base: str, db: dict, full_name: str) -> dict:
+def _attrs(c, col, full: bool = False, seen: dict | None = None) -> list[dict]:
+    """seen: повний текст типу → де він уже був (щоб не повторювати той самий довгий список)."""
+    out = []
+    for a in _items(col):
+        t = c.String(a.Тип)
+        item = {"name": a.Имя, "synonym": a.Синоним, "type": t}
+        parts = [x for x in t.split(", ") if x]
+        if not full and len(parts) > TYPE_LIST_MAX:
+            if seen is not None and t in seen:
+                item["type"] = f"як у {seen[t]}"
+            else:
+                item["type"] = f"складений тип, {len(parts)} варіантів: {', '.join(parts[:3])}, …"
+                if seen is not None:
+                    seen[t] = a.Имя
+        out.append(item)
+    return out
+
+
+def _describe(base: str, db: dict, full_name: str, full_types: bool = False, only: str = "") -> dict:
     c = _ctx(base, db)
+    seen: dict = {}
     o = c.Метаданные.НайтиПоПолномуИмени(full_name)
     if o is None:
         raise BridgeError(f"обʼєкт '{full_name}' не знайдено (формат: Документ.Имя, Справочник.Имя, …)")
     res: dict[str, Any] = {"full_name": o.ПолноеИмя(), "synonym": o.Синоним}
     for prop, key in (("Измерения", "dimensions"), ("Ресурсы", "resources"), ("Реквизиты", "attributes")):
         try:
-            res[key] = _attrs(c, getattr(o, prop))
+            res[key] = _attrs(c, getattr(o, prop), full_types, seen)
         except Exception:  # noqa: BLE001
             pass
     try:
-        res["tabular_sections"] = [{"name": t.Имя, "synonym": t.Синоним, "attributes": _attrs(c, t.Реквизиты)}
+        res["tabular_sections"] = [{"name": t.Имя, "synonym": t.Синоним, "attributes": _attrs(c, t.Реквизиты, full_types, seen)}
                                    for t in _items(o.ТабличныеЧасти)]
     except Exception:  # noqa: BLE001
         pass
@@ -379,6 +398,17 @@ def _describe(base: str, db: dict, full_name: str) -> dict:
         res["register_records"] = [r.ПолноеИмя() for r in _items(o.Движения)]
     except Exception:  # noqa: BLE001
         pass
+    if only:  # лише один реквізит (з усіма типами)
+        found = [{**a, "section": k} for k in ("dimensions", "resources", "attributes") for a in res.get(k) or []
+                 if a["name"].lower() == only.lower()]
+        found += [{**a, "section": t["name"]} for t in res.get("tabular_sections") or [] for a in t["attributes"]
+                  if a["name"].lower() == only.lower()]
+        if not found:
+            raise BridgeError(f"у '{full_name}' немає реквізиту '{only}'")
+        return {"full_name": res["full_name"], "attribute": found}
+    if seen:
+        res["types_note"] = ("Довгі складені типи скорочено. Повний список: describe_object(base, full_name, "
+                             "attribute=\"Імʼя\") або full_types=true.")
     return res
 
 
@@ -622,12 +652,14 @@ async def list_metadata(base: str, kind: str, mask: str = "") -> dict:
 
 
 @mcp.tool()
-async def describe_object(base: str, full_name: str) -> dict:
+async def describe_object(base: str, full_name: str, attribute: str = "", full_types: bool = False) -> dict:
     """Структура обʼєкта: реквізити з типами, табличні частини, виміри/ресурси регістрів, рухи документа,
-    форми з типом (Обычная / Управляемая). full_name: «Документ.РеализацияТоваровУслуг»."""
+    форми з типом (Обычная / Управляемая). full_name: «Документ.РеализацияТоваровУслуг».
+    Складений тип із понад 5 варіантів показується коротко («складений тип, 80 варіантів»), а повтор — «як у …».
+    Усі типи одного реквізиту: attribute="Субконто1". Усі типи всіх реквізитів: full_types=true (довго)."""
     try:
         _, db = allowed_base(base)
-        res = await _run(_describe, base, db, full_name)
+        res = await _run(_describe, base, db, full_name, full_types or bool(attribute), attribute)
         audit({"tool": "describe_object", "base": base, "object": full_name})
         return res
     except Exception as e:  # noqa: BLE001
@@ -945,19 +977,55 @@ async def settings_remove_base(base: str) -> dict:
 
 
 @mcp.tool()
-async def settings_project_files(base: str) -> dict:
+async def settings_project_files(base: str = "", wait: int = 60, job: str = "") -> dict:
     """Створити / оновити файли проєкту бази в її робочій папці (project_dir): AGENTS.md і CLAUDE.md
     з правилами бази, скіли Майстерні для встановлених агентів (Claude, Cursor, OpenCode, Codex…),
-    .mcp.json і .v8-project.json. Власний текст користувача в AGENTS.md / CLAUDE.md не змінюється."""
+    .mcp.json і .v8-project.json. Власний текст користувача в AGENTS.md / CLAUDE.md не змінюється.
+    Працює у фоні: відповідь через wait секунд. Якщо state = running, у відповіді вже є written (що створено),
+    skipped і step (що робиться зараз). Стан пізніше: settings_project_files(job="…")."""
     try:
+        if job:
+            j = _pf_jobs.get(job)
+            if not j:
+                return {"error": f"немає завдання '{job}' (Міст міг перезапуститися)"}
+            return await _pf_wait(j, wait)
+        busy = next((j for j in _pf_jobs.values() if j["base"] == base and j["state"] == "running"), None)
+        if busy:
+            return await _pf_wait(busy, wait)
         import bas_project
         cfg, path, reg = _settings_ctx()
         exe = Path(sys.executable)
-        res = bas_project.generate(cfg, path, reg, base, str(exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe),
-                                   Path(__file__).resolve())
-        return res
+        py = str(exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe)
+        j = {"job": f"project-{base}-{_stamp()}", "base": base, "state": "running", "step": "початок",
+             "written": [], "skipped": [], "started": dt.datetime.now().isoformat(timespec="seconds")}
+        _pf_jobs[j["job"]] = j
+
+        def work():
+            try:
+                res = bas_project.generate(cfg, path, reg, base, py, Path(__file__).resolve(), j)
+                j.update({k: v for k, v in res.items() if k not in ("written", "skipped")})
+                j["state"] = "done"
+            except Exception as e:  # noqa: BLE001
+                j.update(state="error", error=str(e))
+            j.pop("step", None)
+
+        threading.Thread(target=work, daemon=True).start()
+        return await _pf_wait(j, wait)
     except Exception as e:  # noqa: BLE001
         return _err(e)
+
+
+_pf_jobs: dict[str, dict] = {}
+
+
+async def _pf_wait(j: dict, wait: int) -> dict:
+    end = time.time() + max(0, min(int(wait), 600))
+    while j["state"] == "running" and time.time() < end:
+        await asyncio.sleep(1)
+    res = {**j, "written": list(j["written"]), "skipped": list(j["skipped"])}
+    if res["state"] == "running":
+        res["hint"] = f"Ще створюється. Стан: settings_project_files(job=\"{j['job']}\")"
+    return res
 
 
 @mcp.tool()
@@ -1137,7 +1205,8 @@ def _summarize_check(job: dict, text: str, ok: bool, baseline: str, bfile: Path)
 
 def _ensure_idle(base: str) -> None:
     """Конфігуратор і запуск обробки в одній базі — по одному: інакше блокування або зіпсований результат."""
-    busy = next((j for j in _jobs.values() if j["base"] == base and j["state"] == "running"), None)
+    busy = next((j for j in _jobs.values() if j["base"] == base and j["state"] == "running"
+                 and not j["kind"].startswith("epf_")), None)  # збирання обробок базу не відкриває
     if busy:
         raise BridgeError(f"у базі '{base}' ще виконується {busy['kind']} ({busy['job']}). "
                           f"Дочекайтеся кінця: designer_status / enterprise_status(\"{busy['job']}\")")
@@ -1400,6 +1469,152 @@ async def designer_status(job: str = "", wait: int = 60) -> dict:
     if not j:
         return {"error": f"операції '{job}' немає (Міст міг перезапуститися). Запустіть її знову"}
     return await _designer_wait(j, wait)
+
+
+# ───────────────────────────── зовнішні обробки й звіти: розбирання, збирання, перевірка ─────────────────────────────
+# Працюють через скрипти cc-1c-skills і тимчасову порожню базу: базу користувача не відкривають, пароль не потрібен.
+
+def _cc_script(name: str) -> Path:
+    cc = bc.dev_tools(load_config()).get("cc_skills")
+    f = Path(cc or "") / ".claude" / "skills" / name / "scripts" / f"{name}.py"
+    if not cc or not f.exists():
+        raise BridgeError("не знайдено скіли 1С (cc-1c-skills). Відкрийте Пульт → «Стан системи» і натисніть «Встановити»")
+    return f
+
+
+def _in_project(v: dict, rel: str, what: str) -> Path:
+    """Шлях лише всередині робочої папки проєкту бази (без виходу через «..»)."""
+    root = Path(os.path.realpath(v["project_dir"]))
+    f = Path(rel)
+    f = Path(os.path.realpath(f if f.is_absolute() else root / f))
+    if not f.is_relative_to(root):
+        raise BridgeError(f"{what} має бути в робочій папці проєкту {root}, а не {f}")
+    return f
+
+
+def _epf_job(base: str, kind: str, cmd: list[str], logs: Path, extra: dict, done=None) -> dict:
+    import subprocess
+    jid = f"{kind}-{base}-{_stamp()}"
+    job = {"job": jid, "base": base, "kind": kind, "state": "running",
+           "started": dt.datetime.now().isoformat(timespec="seconds"), **extra}
+    _jobs[jid] = job
+    work = logs / jid
+    work.mkdir(parents=True, exist_ok=True)
+
+    def run():
+        t0 = time.time()
+        try:  # cwd — порожній каталог: скрипт не підхопить чужий .v8-project.json
+            p = subprocess.run(cmd, cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=1800, creationflags=0x08000000, stdin=subprocess.DEVNULL,
+                               env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+            out = (p.stdout or "") + (("\n" + p.stderr) if p.stderr.strip() else "")
+            job.update(state="done" if p.returncode == 0 else "error", exit_code=p.returncode, log=out[-4000:])
+        except subprocess.TimeoutExpired:
+            job.update(state="error", log="перевищено 30 хв")
+        except Exception as e:  # noqa: BLE001
+            job.update(state="error", log=str(e))
+        if done:
+            try:
+                done(job)
+            except Exception as e:  # noqa: BLE001
+                job["note"] = str(e)
+        job["seconds"] = round(time.time() - t0)
+        audit({"tool": kind, "base": base, "job": jid, "result": job["state"], "seconds": job["seconds"]})
+
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+def _epf_ctx(base: str) -> tuple[dict, dict, Path, str]:
+    v, db, logs = _designer_ctx(base, "none")
+    if not v.get("project_dir"):
+        raise BridgeError("не задано робочу папку проєкту бази (Пульт → база → Розробка)")
+    return v, db, logs, str(Path(db["exe"]).parent)
+
+
+@mcp.tool()
+async def epf_dump(base: str, epf: str, out_dir: str = "", overwrite: bool = False, wait: int = 120) -> dict:
+    """Розібрати зовнішню обробку чи звіт (.epf / .erf) у XML-файли, щоб читати й правити код.
+    epf: шлях у робочій папці проєкту (зазвичай «epf\\Імʼя.epf»). out_dir: куди (за замовчуванням src\\epf\\<Імʼя>).
+    Розбирає Конфігуратор цієї копії (потрібен config_access не нижче read): так зберігаються посилальні типи
+    реквізитів (СправочникСсылка тощо), які в порожній базі зникли б. Дані бази не змінюються.
+    Стан тривалого розбору: designer_status(job)."""
+    try:
+        v, db, logs = _designer_ctx(base, "read")
+        if not v.get("project_dir"):
+            raise BridgeError("не задано робочу папку проєкту бази (Пульт → база → Розробка)")
+        root = Path(v["project_dir"])
+        f = _in_project(v, epf if Path(epf).is_absolute() or Path(epf).parts[:1] == ("epf",) else str(Path("epf") / epf), "обробка")
+        if f.suffix.lower() not in (".epf", ".erf") or not f.is_file():
+            raise BridgeError(f"немає файлу обробки чи звіту {f}")
+        out = _in_project(v, out_dir or str(Path("src") / "epf" / f.stem), "каталог для XML")
+        if out.exists() and any(out.iterdir()) and not overwrite:
+            raise BridgeError(f"каталог {out} не порожній. Щоб перезаписати, overwrite=true (спершу закомітьте правки)")
+        out.mkdir(parents=True, exist_ok=True)
+        job = _designer_start(base, "dump_epf", db, ["/DumpExternalDataProcessorOrReportToFiles", str(out), str(f)], logs,
+                              {"epf": str(f.relative_to(root)), "out_dir": str(out)})
+        return await _designer_wait(job, wait)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+def _epf_build_cmd(v: dict, v8: str, src: Path, out: Path, check: bool) -> list[str]:
+    ctx = "ThickClientOrdinaryApplication,Server" if (v.get("info") or {}).get("forms") == "звичайні" else "ThinClient,Server"
+    cmd = [sys.executable, "-X", "utf8", str(_cc_script("epf-build")), "-V8Path", v8, "-SourceFile", str(src),
+           "-OutputFile", str(out), "-Checks", "modules,handlers" if check else "off", "-Context", ctx]
+    cf = Path(v["project_dir"]) / "src" / "cf"
+    if check and (cf / "Configuration.xml").exists():
+        cmd += ["-ConfigSrc", str(cf)]  # щоб перевірка бачила загальні модулі конфігурації
+    return cmd
+
+
+def _epf_src(v: dict, src: str) -> Path:
+    f = _in_project(v, src, "XML-джерела обробки")
+    if f.is_dir():
+        xml = [x for x in f.glob("*.xml")]
+        if len(xml) != 1:
+            raise BridgeError(f"у {f} має бути один кореневий XML обробки, знайдено: {[x.name for x in xml]}")
+        f = xml[0]
+    if not f.is_file():
+        raise BridgeError(f"немає файлу {f}")
+    return f
+
+
+@mcp.tool()
+async def epf_build(base: str, src: str, epf: str = "", check: bool = True, wait: int = 180) -> dict:
+    """Зібрати зовнішню обробку чи звіт з XML у файл у <project_dir>\\epf (звідти її бере enterprise_run).
+    src: кореневий XML або каталог з ним (наприклад «src\\epf\\МояОбробка»). epf: імʼя файлу (за замовчуванням
+    <Імʼя>.epf). check: перед збиранням синтакс-контроль модулів у режимі бази (звичайний / керований застосунок),
+    з загальними модулями з src\\cf, якщо вони вивантажені. З помилками файл не створюється.
+    База користувача не відкривається. Стан тривалого збирання: designer_status(job)."""
+    try:
+        v, db, logs, v8 = _epf_ctx(base)
+        f = _epf_src(v, src)
+        kind_ext = ".erf" if "ExternalReport" in f.read_text(encoding="utf-8-sig", errors="replace")[:3000] else ".epf"
+        name = epf or (f.stem + kind_ext)
+        out = _in_project(v, str(Path("epf") / name), "файл обробки")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        job = _epf_job(base, "epf_build", _epf_build_cmd(v, v8, f, out, check), logs,
+                       {"src": str(f), "epf": str(out)},
+                       done=lambda j: j.update(sha256=bc.file_sha256(out)) if j["state"] == "done" and out.exists() else None)
+        return await _designer_wait(job, wait)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+async def epf_check(base: str, src: str, wait: int = 180) -> dict:
+    """Синтакс-контроль модулів зовнішньої обробки чи звіту з XML (без створення файлу в epf).
+    src: кореневий XML або каталог з ним. Режим — за типом форм бази. У log — помилки зі рядком і колонкою."""
+    try:
+        v, db, logs, v8 = _epf_ctx(base)
+        f = _epf_src(v, src)
+        tmp = logs / f"check-{_stamp()}.epf"
+        job = _epf_job(base, "epf_check", _epf_build_cmd(v, v8, f, tmp, True), logs, {"src": str(f)},
+                       done=lambda j: tmp.unlink(missing_ok=True))
+        return await _designer_wait(job, wait)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
 
 
 # ───────────────────────────── запуск обробки в клієнті 1С ─────────────────────────────
@@ -1680,5 +1895,6 @@ def _testrunner_status() -> dict:
 
 
 if __name__ == "__main__":
+    bc.migrate_passwords_safe()
     _start_sweeper()
     mcp.run()

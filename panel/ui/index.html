@@ -371,6 +371,14 @@ async function etest() { esave(); $("etest").textContent = "Підключаюс
 async function esubmit() {
   esave();
   const regen = $("regen").checked;
+  const orig = S.bases.find(b => b.id === E.id) || {};
+  const connChanged = !!E.password || ["type", "path", "server", "ref", "user", "v8path"].some(k => (E[k] || "") !== (orig[k] || ""));
+  if (connChanged && E.copy) {  // неправильний пароль чи шлях краще побачити зараз, а не під час роботи агента
+    toast("Перевіряю вхід у базу…");
+    const t = await api.test_new(E);
+    if (t.ok) E.info = { config: t.config, synonym: t.synonym, version: t.version, platform: t.platform, compatibility: t.compatibility, forms: t.forms, checked: new Date().toISOString().slice(0, 19) };
+    else if (!confirm(`Не вдалося увійти в базу з цими даними:\n${t.error}\n\nЗберегти все одно?`)) return drawEditor("Не вдалося увійти: " + t.error);
+  }
   const data = { ...E }; delete data.info; if (E.info?.checked) data.info = E.info;
   const r = await api.save_base(data);
   if (!r.ok) return drawEditor(r.error);

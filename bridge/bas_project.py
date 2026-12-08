@@ -5,7 +5,7 @@
   CLAUDE.md            — для Claude Code: імпорт AGENTS.md;
   <агент>/skills/...   — скіли Майстерні у форматі SKILL.md для кожного встановленого агента;
   .mcp.json, .cursor/mcp.json — підключення Мосту на рівні проєкту;
-  .v8-project.json     — реєстр бази для скілів cc-1c-skills (містить пароль → додається в .gitignore).
+  .v8-project.json     — реєстр бази для скілів cc-1c-skills (без пароля: він лише у сховищі Windows).
 Власний текст користувача в AGENTS.md / CLAUDE.md не чіпаємо: змінюємо лише блок між маркерами.
 """
 from __future__ import annotations
@@ -224,11 +224,15 @@ def _install_cc_skills(project: Path, cc: Path, agent: str, python: str) -> tupl
         if p.exists() and _is_link(p):
             return [], [f"{rel}: це посилання на іншу папку, тому скіли 1С не встановлено"]
         p = p.parent
-    r = subprocess.run([python, "-X", "utf8", str(cc / "scripts" / "switch.py"), CC_PLATFORM[agent],
-                        "--project-dir", str(project), "--runtime", "python"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
-                       creationflags=0x08000000)
-    if r.returncode:
+    try:
+        r = subprocess.run([python, "-X", "utf8", str(cc / "scripts" / "switch.py"), CC_PLATFORM[agent],
+                            "--project-dir", str(project), "--runtime", "python"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+                           stdin=subprocess.DEVNULL, creationflags=0x08000000)
+    except subprocess.TimeoutExpired:
+        # Копіювання займає до пів хвилини; буває, що switch.py після нього не завершується. Тоді рахуємо, що є.
+        r = None
+    if r is not None and r.returncode:
         return [], [f"{rel}: скіли 1С не встановлено ({(r.stderr or r.stdout).strip()[-200:]})"]
     n = 0
     q = python
@@ -240,6 +244,10 @@ def _install_cc_skills(project: Path, cc: Path, agent: str, python: str) -> tupl
         if t2 != t:
             md.write_text(t2, encoding="utf-8")
         n += 1
+    if r is None:
+        if not n:
+            return [], [f"{rel}: скіли 1С не встановлено: switch.py не відповів за 3 хв. Решту файлів створено"]
+        return [f"{rel}: скіли 1С (cc-1c-skills): {n}"], [f"{rel}: switch.py не завершився за 3 хв, але скіли скопійовано ({n})"]
     return [f"{rel}: скіли 1С (cc-1c-skills): {n}"], []
 
 
@@ -257,7 +265,9 @@ def _gitignore(project: Path, lines: list[str]) -> None:
         g.write_text(old.rstrip("\n") + ("\n" if old else "") + "# BAS Асистент\n" + "\n".join(add) + "\n", encoding="utf-8")
 
 
-def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Path) -> dict:
+def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Path, out: dict | None = None) -> dict:
+    """out: спільний словник для стану у фоні — written, skipped і step (що робиться зараз)."""
+    out = {} if out is None else out
     v = bc.base_view(cfg, reg, bid)
     if not v["copy"]:
         raise bc.ConfigError("база не підтверджена як копія")
@@ -265,8 +275,9 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
         raise bc.ConfigError("не задано робочу папку проєкту (вкладка «Розробка»)")
     project = Path(v["project_dir"])
     project.mkdir(parents=True, exist_ok=True)
-    written, skipped = [], []
+    written, skipped = out.setdefault("written", []), out.setdefault("skipped", [])
 
+    out["step"] = "AGENTS.md і CLAUDE.md"
     _write_block(project / "AGENTS.md", agents_md(v))
     _write_block(project / "CLAUDE.md", "Правила роботи з цією базою: @AGENTS.md")
     written += ["AGENTS.md", "CLAUDE.md"]
@@ -275,16 +286,19 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
     want = {"claude"} | {k for k in SKILL_DIRS if k in installed}
     tools = bc.dev_tools(cfg)
     for k in sorted(want):
+        out["step"] = f"скіли Майстерні для {k}"
         w, s = _copy_skills(project, SKILL_DIRS[k])
         written += w
         skipped += s
         if tools["cc_skills"]:
+            out["step"] = f"скіли 1С (cc-1c-skills) для {k}: це найдовший крок, до кількох хвилин"
             w, s = _install_cc_skills(project, Path(tools["cc_skills"]), k, python)
             written += w
             skipped += s
     if not tools["cc_skills"]:
         skipped.append("скіли 1С (cc-1c-skills) не встановлено на компʼютері. Відкрийте Пульт → «Стан системи» і натисніть «Встановити»")
 
+    out["step"] = ".mcp.json і .v8-project.json"
     spec = bc.server_spec(python, bridge, path)
     _merge_mcp(project / ".mcp.json", spec, True)
     written.append(".mcp.json")
@@ -295,7 +309,8 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
     d = next((x for x in reg["databases"] if x["id"] == bid), None)
     if d:
         bc.write_json(project / ".v8-project.json", {"v8path": d.get("v8path") or bc.default_v8path(reg), "default": bid,
-                                                     "databases": [{**d, "configSrc": str(project / "src" / "cf")}]})
+                                                     "databases": [{**{k: v for k, v in d.items() if k != "password"},
+                                                                    "configSrc": str(project / "src" / "cf")}]})
         written.append(".v8-project.json")
     # скіли агентів генеруються (оновлюються з Пульта) — у git не потрібні
     _gitignore(project, [".v8-project.json", ".v8-project.json.bak", "dump.log", *[f"{SKILL_DIRS[k]}/" for k in sorted(want)]])

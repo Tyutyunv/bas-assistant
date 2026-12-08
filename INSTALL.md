@@ -38,6 +38,7 @@
 - `settings_get` показує, що налаштовано;
 - `settings_add_base(base, fields)` додає копію бази. Поля: `{"name", "type": "file", "path"}` або `{"type": "server", "server", "ref"}`, `user`, `access`, `project_dir`…;
 - `settings_update_base`, `settings_remove_base`, `settings_project_files`, `project_info`, `open_panel`;
+- `epf_dump`, `epf_build`, `epf_check` розбирають, збирають і перевіряють зовнішні обробки й звіти (розбирає Конфігуратор копії, щоб не загубити посилальні типи; збирання й перевірка йдуть у тимчасовій базі);
 - `designer_dump`, `designer_check`, `designer_load`, `designer_status` вивантажують конфігурацію в XML, перевіряють синтаксис
   і завантажують зміни в копію. Пароль бази Міст підставляє сам: **не проси його в користувача й не запускай `1cv8` напряму**;
 - `enterprise_run(base, epf, param)` запускає зовнішню обробку з `<project_dir>\epf` у клієнті 1С на копії, `enterprise_status(job)` показує її стан.

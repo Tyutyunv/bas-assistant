@@ -25,6 +25,7 @@ import bas_bridge as b  # noqa: E402
 import bas_config as bc  # noqa: E402
 import bas_guard as g  # noqa: E402
 
+bc._secret_store = {}  # паролі тестових баз — у памʼяті, а не у сховищі Windows
 V8 = bc.default_v8path({})
 NO_1C = bool(os.environ.get("BAS_TEST_NO_1C")) or not V8
 OPENED: list[str] = []
@@ -335,6 +336,47 @@ class LocalEdits(unittest.TestCase):
             self.assertIn("Модуль.bsl", g.local_changes_error(self.src))
         finally:
             g._git_changes = old
+
+
+class Passwords(unittest.TestCase):
+    def setUp(self):
+        reset({"tst": {"copy": True}}, [{"id": "tst", "type": "file", "path": r"D:\Copies\T", "password": "Pw-Т1"}])
+
+    def test_password_is_not_in_registry_file(self):
+        cfg, path = bc.load()
+        rf = bc.registry_path(cfg, path)
+        self.assertNotIn("Pw-Т1", rf.read_text(encoding="utf-8"))
+        self.assertEqual(bc.load_registry(cfg, path)["databases"][0]["password"], "Pw-Т1")
+        self.assertTrue(view("tst")["has_password"])
+
+    def test_migration_moves_plain_password_and_scrubs_backups(self):
+        cfg, path = bc.load()
+        rf = bc.registry_path(cfg, path)
+        bc._secret_store.clear()
+        plain = {"databases": [{"id": "tst", "type": "file", "path": r"D:\Copies\T", "password": "Old-Pw"}]}
+        rf.write_text(json.dumps(plain), encoding="utf-8")
+        bak = bc.data_dir(cfg, path) / "backups" / f"{rf.name}.20260101-000000.bak"
+        bak.parent.mkdir(parents=True, exist_ok=True)
+        bak.write_text(json.dumps(plain), encoding="utf-8")
+        proj = TMP / "pwproj"
+        proj.mkdir(exist_ok=True)
+        (proj / ".v8-project.json").write_text(json.dumps(plain), encoding="utf-8")
+        edit(lambda c, r: c["bases"]["tst"].setdefault("dev", {}).update(project_dir=str(proj)))
+        cfg, path = bc.load()
+        rf.write_text(json.dumps(plain), encoding="utf-8")  # edit() уже переніс — повертаємо відкритий пароль
+        with bc.locked():
+            bc.migrate_passwords(cfg, path)
+        for f in (*bak.parent.glob(f"{rf.name}.*.bak"), rf, proj / ".v8-project.json"):
+            self.assertNotIn("Old-Pw", f.read_text(encoding="utf-8"), f)
+        self.assertEqual(bc.load_registry(cfg, path)["databases"][0]["password"], "Old-Pw")
+
+    def test_removed_base_password_is_deleted(self):
+        edit(lambda cfg, reg: reg.update(databases=[]))
+        self.assertEqual(bc._secret_store, {})
+
+    def test_project_file_has_no_password(self):
+        import bas_project as bp
+        self.assertNotIn('**d, "configSrc"', Path(bp.__file__).read_text(encoding="utf-8"))
 
 
 class Jobs(unittest.TestCase):

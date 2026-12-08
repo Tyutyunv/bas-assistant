@@ -224,16 +224,21 @@ def _install_cc_skills(project: Path, cc: Path, agent: str, python: str) -> tupl
         if p.exists() and _is_link(p):
             return [], [f"{rel}: це посилання на іншу папку, тому скіли 1С не встановлено"]
         p = p.parent
-    try:
-        r = subprocess.run([python, "-X", "utf8", str(cc / "scripts" / "switch.py"), CC_PLATFORM[agent],
-                            "--project-dir", str(project), "--runtime", "python"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
-                           stdin=subprocess.DEVNULL, creationflags=0x08000000)
-    except subprocess.TimeoutExpired:
-        # Копіювання займає до пів хвилини; буває, що switch.py після нього не завершується. Тоді рахуємо, що є.
-        r = None
+    for attempt in range(2):
+        try:
+            r = subprocess.run([python, "-X", "utf8", str(cc / "scripts" / "switch.py"), CC_PLATFORM[agent],
+                                "--project-dir", str(project), "--runtime", "python"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+                               stdin=subprocess.DEVNULL, creationflags=0x08000000)
+        except subprocess.TimeoutExpired:
+            # Копіювання займає до пів хвилини; буває, що switch.py після нього не завершується. Тоді рахуємо, що є.
+            r = None
+        # процес упав одразу, нічого не вивівши (так буває, коли антивірус заважає запуску) — пробуємо ще раз
+        if r is None or not r.returncode or (r.stdout or r.stderr).strip():
+            break
     if r is not None and r.returncode:
-        return [], [f"{rel}: скіли 1С не встановлено ({(r.stderr or r.stdout).strip()[-200:]})"]
+        why = (r.stderr or r.stdout).strip()[-200:] or "процес завершився без повідомлення"
+        return [], [f"{rel}: скіли 1С не встановлено (код {r.returncode}: {why}). Повторіть «Файли проєкту»"]
     n = 0
     q = python
     for md in (project / rel).glob("*/SKILL.md"):

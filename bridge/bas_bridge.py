@@ -36,6 +36,22 @@ CONFIG_PATH = bc.config_path()
 CONNECTOR_CLSID = "{181E893D-73A4-4722-B61D-D604B3D67D47}"  # V83.COMConnector
 
 mcp = FastMCP("bas-assistant")
+_call_tool = mcp._tool_manager.call_tool
+
+
+async def _strict_call_tool(name: str, arguments: dict[str, Any], *a, **kw) -> Any:
+    """Невідомий параметр — помилка, а не тихе ігнорування (агент думав, що filter діє, і отримав увесь список)."""
+    tool = mcp._tool_manager.get_tool(name)
+    if tool is not None:
+        known = list((tool.parameters or {}).get("properties", {}))
+        extra = [k for k in (arguments or {}) if k not in known]
+        if extra:
+            from mcp.server.fastmcp.exceptions import ToolError
+            raise ToolError(f"{name}: невідомі параметри {', '.join(extra)}. Параметри інструмента: {', '.join(known)}")
+    return await _call_tool(name, arguments, *a, **kw)
+
+
+mcp._tool_manager.call_tool = _strict_call_tool
 
 
 # ───────────────────────────── конфіг і реєстр баз ─────────────────────────────
@@ -330,11 +346,35 @@ def _base_info(base: str, db: dict) -> dict:
     return info
 
 
+def _remember_info(base: str, res: dict, forms: str = "") -> None:
+    """Назва, версія конфігурації й платформа — у налаштування бази (з них пишеться AGENTS.md проєкту)."""
+    new = {k: res[k] for k in ("config", "synonym", "version", "platform", "compatibility") if res.get(k)}
+    if forms:
+        new["forms"] = forms
+    try:
+        with bc.locked():
+            cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+            prof = cfg.get("bases", {}).get(base)
+            if prof is None:
+                return
+            info = prof.setdefault("info", {})
+            if all(info.get(k) == v for k, v in new.items()):
+                return
+            info.update(new)
+            info["checked"] = dt.datetime.now().isoformat(timespec="seconds")
+            bc.save(cfg, path)
+    except Exception:  # noqa: BLE001
+        pass  # опис лише допомагає, через нього операція не повинна падати
+
+
 def _list_metadata(base: str, db: dict, kind: str, mask: str) -> dict:
     if kind not in KINDS:
         raise BridgeError(f"невідомий вид '{kind}'. Доступні: {', '.join(KINDS)}")
     c = _ctx(base, db)
-    rx = re.compile(mask, re.IGNORECASE) if mask else None
+    try:
+        rx = re.compile(mask, re.IGNORECASE) if mask else None
+    except re.error:
+        rx = re.compile(re.escape(mask), re.IGNORECASE)  # не регулярний вираз — шукаємо як текст
     out = []
     for o in _items(getattr(c.Метаданные, kind)):
         name, syn = o.Имя, o.Синоним
@@ -532,9 +572,11 @@ def _shown_code(code: str, params: dict) -> str:
         "\n".join("// " + ln for ln in text.splitlines())
 
 
-def _exec(base: str, db: dict, code: str, dry: bool, params: dict | None = None) -> dict:
+def _exec(base: str, db: dict, code: str, dry: bool, params: dict | None = None, safe: bool = True) -> dict:
     epf = _exec_epf(base, db)
-    if params:
+    if not safe:
+        ans = epf.ВыполнитьКод(code, dry, _to_1c(_connections[base], params or {}), True)
+    elif params:
         ans = epf.ВыполнитьКод(code, dry, _to_1c(_connections[base], params))
     else:
         ans = epf.ВыполнитьКод(code, dry)
@@ -548,7 +590,9 @@ def _exec(base: str, db: dict, code: str, dry: bool, params: dict | None = None)
         res["data_may_have_changed"] = True
         warnings.append("УВАГА: транзакцію завершено зсередини, дані могли змінитися навіть під час пробного запуску. "
                         "Негайно повідомте користувача й перевірте дані.")
-    if not res["safe_mode"] and base not in _safe_mode_warned:
+    if not safe:
+        res["safe_mode_off"] = "на прохання агента (повний доступ): код конфігурації міг писати файли"
+    elif not res["safe_mode"] and base not in _safe_mode_warned:
         _safe_mode_warned.add(base)  # повторювати в кожній відповіді не треба: safe_mode = false видно й так
         warnings.append("Безпечний режим платформи не ввімкнувся (так буває із серверними базами): файли, COM і мережу "
                         "обмежує лише перевірка коду. Повідомте про це користувача один раз.")
@@ -562,6 +606,11 @@ def _exec(base: str, db: dict, code: str, dry: bool, params: dict | None = None)
     if warnings:
         res["warning"] = " ".join(warnings)
     return res
+
+
+def _full_access(db: dict) -> bool:
+    """Повний доступ, який людина ввімкнула в Пульті: зміни даних без підтверджень і запуск будь-яких обробок."""
+    return db.get("access") == "data" and db.get("confirm") == "none" and db.get("run_epf") == "free"
 
 
 def _pending_change(base: str, change_id: str, db: dict) -> dict:
@@ -583,7 +632,10 @@ def _apply_exec(base: str, p: dict) -> dict:
     _, db = allowed_base(base, "data")
     if _fingerprint(db) != p["fp"]:
         raise BridgeError("змінилися реквізити підключення до бази, тому нічого не застосовано. Повторіть preview_code")
-    return _exec(base, db, p["code"], False, p.get("params"))
+    if not p.get("safe", True) and not _full_access(db):
+        raise BridgeError("для бази вже немає повного доступу, тому без безпечного режиму нічого не застосовано. "
+                          "Повторіть preview_code")
+    return _exec(base, db, p["code"], False, p.get("params"), p.get("safe", True))
 
 
 def _ask_code_approval(base: str, change_id: str, p: dict) -> tuple[str, bool]:
@@ -629,6 +681,9 @@ async def base_info(base: str) -> dict:
     try:
         _, db = allowed_base(base)
         res = await _run(_base_info, base, db)
+        mode = str(res.get("default_run_mode") or "").lower()
+        forms = ("звичайні" if ("обычн" in mode or "ordinary" in mode or "звичайн" in mode) else "керовані") if mode else ""
+        await asyncio.to_thread(_remember_info, base, res, forms)
         trs = _testrunner_status()
         res["testrunner"] = {"active_base": trs.get("active", ""), "this_base_active": trs.get("active") == base,
                              "config": trs.get("configs", {}).get(base, "")}
@@ -641,7 +696,8 @@ async def base_info(base: str) -> dict:
 @mcp.tool()
 async def list_metadata(base: str, kind: str, mask: str = "") -> dict:
     """Список обʼєктів метаданих одного виду (Справочники, Документы, РегистрыНакопления, Отчеты,
-    Обработки, ОбщиеМодули, HTTPСервисы, …). mask: регулярний вираз по імені або синоніму."""
+    Обработки, ОбщиеМодули, HTTPСервисы, …). mask: відбір за частиною імені або синоніма, без урахування регістру
+    (регулярний вираз, напр. "Конвертац" або "^Обмен"). Великі види (сотні обʼєктів) краще викликати з mask."""
     try:
         _, db = allowed_base(base)
         res = await _run(_list_metadata, base, db, kind, mask)
@@ -684,7 +740,7 @@ async def run_query(base: str, text: str, params: dict | None = None, limit: int
 
 
 @mcp.tool()
-async def preview_code(base: str, code: str, params: dict | None = None) -> dict:
+async def preview_code(base: str, code: str, params: dict | None = None, safe_mode: bool = True) -> dict:
     """ПРОБНИЙ запуск коду 1С, що змінює дані (лише для баз з access = "data").
     Код виконується в транзакції, яку Міст потім відкочує, і в безпечному режимі платформи. Видно результат
     (змінна `Результат`), помилки й повідомлення (`Сообщить`). Повної гарантії немає: код самої конфігурації,
@@ -698,9 +754,16 @@ async def preview_code(base: str, code: str, params: dict | None = None) -> dict
     Заборонено: керування транзакціями, файли (зокрема ОткрытьФайл), COM, мережа, запуск програм, фонові завдання,
     безпечний і привілейований режими, Выполнить/Вычислить, Новый("Тип"). ЗаписьXML/ЗаписьJSON у рядок дозволено.
     Транзакцію відкриває й завершує Міст. Якщо помилка — дивіться error (з причинами) і event_log
-    (помилки цього сеансу з журналу реєстрації)."""
+    (помилки цього сеансу з журналу реєстрації).
+    safe_mode=false — без безпечного режиму платформи, лише для копій з повним доступом (access=data, confirm=none,
+    run_epf=free). Потрібно, коли код САМОЇ конфігурації пише тимчасові файли (напр. завантаження правил обміну БСП)
+    і падає з «Встановлений безпечний режим». Ваш код перевіряється так само, транзакція так само відкочується,
+    але файли, які встигне записати конфігурація, лишаються. apply_code виконає зміну в тому самому режимі."""
     try:
         _, db = allowed_base(base, "data")
+        if not safe_mode and not _full_access(db):
+            raise BridgeError(f"safe_mode=false дозволено лише для копій з повним доступом (access=data, confirm=none, "
+                              f"run_epf=free). Для '{base}' його вмикає людина в Пульті: «Повний доступ без підтверджень»")
         try:
             code = guard.normalize_code(code)
         except ValueError as e:
@@ -709,14 +772,15 @@ async def preview_code(base: str, code: str, params: dict | None = None) -> dict
         if bad:
             raise BridgeError(guard.explain(bad))
         params = check_params(params)
-        res = await _run(_exec, base, db, code, True, params)
+        res = await _run(_exec, base, db, code, True, params, safe_mode)
         cid = ""
         if res["success"]:
             now = time.time()
             for k in [k for k, v in _pending.items() if now > v["expires"]]:
                 _pending.pop(k, None)
             cid = uuid.uuid4().hex[:12]  # новий для кожного запуску: старе схвалення не підійде
-            _pending[cid] = {"base": base, "code": code, "params": params, "shown": _shown_code(code, params),
+            shown = _shown_code(code, params) + ("" if safe_mode else "\n// ── Без безпечного режиму платформи ──")
+            _pending[cid] = {"base": base, "code": code, "params": params, "shown": shown, "safe": safe_mode,
                              "expires": now + PENDING_TTL, "fp": _fingerprint(db),
                              "preview": {"result": res["result"][:4000], "messages": res["messages"][:4000],
                                          "safe_mode": res["safe_mode"]}}
@@ -727,7 +791,7 @@ async def preview_code(base: str, code: str, params: dict | None = None) -> dict
                            "Коротко поясніть користувачу зміну й викличте apply_code(base, change_id): "
                            "Міст покаже код у Пульті й дочекається рішення людини.")
         audit({"tool": "preview_code", "base": base, "change_id": cid, "code": _shown_code(code, params)[:20000],
-               "success": res["success"],
+               "safe_mode": safe_mode, "success": res["success"],
                "error": res["error"], "warning": res.get("warning", "")})
         return res
     except Exception as e:  # noqa: BLE001
@@ -1087,12 +1151,11 @@ def _forms_kind(base: str, db: dict, v: dict) -> str:
         return kind
     try:
         c = _ctx(base, db)
-        mode = c.String(c.Метаданные.ОсновнойРежимЗапуска).lower()
+        md = c.Метаданные
+        mode = c.String(md.ОсновнойРежимЗапуска).lower()
         kind = "звичайні" if ("обычн" in mode or "ordinary" in mode or "звичайн" in mode) else "керовані"
-        with bc.locked():
-            cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
-            cfg["bases"][base].setdefault("info", {})["forms"] = kind
-            bc.save(cfg, path)
+        _remember_info(base, {"config": md.Имя, "synonym": md.Синоним, "version": md.Версия,
+                              "compatibility": c.String(md.РежимСовместимости)}, kind)
     except Exception:  # noqa: BLE001
         kind = ""
     return kind
@@ -1172,14 +1235,23 @@ def _baseline_file(logs: Path, base: str, ops: list[str]) -> Path:
     return logs / f"check-baseline-{base}-{tag}.json"
 
 
-def _summarize_check(job: dict, text: str, ok: bool, baseline: str, bfile: Path) -> None:
-    """Замість хвоста журналу — список помилок; з базовим рівнем — лише нові."""
+def _summarize_check(job: dict, text: str, ok: bool, baseline: str, bfile: Path, limit: int = 40,
+                     code: int | None = None) -> None:
+    """Замість хвоста журналу — список помилок; з базовим рівнем — лише нові. Без базового рівня (і під час
+    його збереження) самі повідомлення не повертаємо: це стан до правок, а коштує він тисячі токенів щоразу."""
     entries = _check_entries(text)
     job["errors_total"] = len(entries)
+    job["log_lines"] = sum(1 for ln in text.splitlines() if ln.strip())
     new = entries
     if baseline == "save":
         bfile.write_text(json.dumps(entries, ensure_ascii=False, indent=1), encoding="utf-8")
         job["baseline"] = f"збережено ({len(entries)} повідомлень): наступні перевірки показуватимуть лише нові"
+        new = []
+    elif baseline == "compare" and not bfile.exists() and entries:
+        job["baseline"] = (f"базового рівня ще немає, тому {len(entries)} повідомлень не показано (усі — у log_file). "
+                           "Якщо це стан до ваших правок, повторіть designer_check з baseline=\"save\"; "
+                           "показати всі зараз — baseline=\"ignore\"")
+        new = []
     elif baseline == "compare" and bfile.exists():
         from collections import Counter
         known = Counter(_check_key(e) for e in json.loads(bfile.read_text(encoding="utf-8")))
@@ -1191,16 +1263,17 @@ def _summarize_check(job: dict, text: str, ok: bool, baseline: str, bfile: Path)
             else:
                 new.append(e)
         job["baseline"] = f"порівняно з базовим рівнем: нових {len(new)}, відомих раніше {len(entries) - len(new)}"
-    elif baseline == "compare":
-        job["baseline"] = ("базового рівня ще немає: показано всі повідомлення. Якщо це стан до ваших правок, "
-                           "повторіть з baseline=\"save\", і далі бачитимете лише нові")
-    job["errors"] = [e[:500] for e in new[:40]]
-    if len(new) > 40:
-        job["errors_more"] = len(new) - 40
+    limit = max(0, int(limit))
+    job["errors"] = [e[:500] for e in new[:limit]]
+    if len(new) > limit:
+        job["errors_more"] = len(new) - limit
     if entries or ok:
         job.pop("log", None)  # повний журнал лишається у log_file
     if not entries and ok:
         job["result"] = "помилок не виявлено"
+    elif not entries and code not in (None, 0):
+        job["result"] = (f"процес 1С завершився з кодом {code} без повідомлень перевірки: його зупинили ззовні "
+                         "або платформа впала. Повторіть перевірку")
 
 
 def _ensure_idle(base: str) -> None:
@@ -1216,10 +1289,74 @@ def _stamp() -> str:
     return f"{dt.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:12]}"  # унікально й для запусків в одну секунду
 
 
+ACCESS_VIOLATION = (3221225477, -1073741819)  # 0xC0000005: платформа впала на старті
+CHECK_TIMEOUT_DEFAULT = 1800  # перевірка, для якої ще немає типового часу
+CHECK_TIMEOUT_MIN = 600
+STAGE_TEXT = {"load": "завантаження XML", "update_db": "оновлення БД", "load_update_db": "завантаження й оновлення БД",
+              "check": "синтакс-контроль", "dump": "вивантаження", "extensions": "список розширень",
+              "dump_epf": "розбирання обробки", "done": "завершено"}
+LOAD_NEW = re.compile(r"^\s*(Нов\w*\s+об\S*|New object)", re.I)
+LOAD_CHANGED = re.compile(r"^\s*(Об\S*\s+(змінено|изменен\w*)|Object (was )?(changed|modified))", re.I)
+LOAD_REG = re.compile(r"^\s*(Реєстрац\w*\s+змінено|Регистрац\w*\s+изменен\w*|Registration (was )?changed)", re.I)
+_durations_lock = threading.Lock()
+
+
+def _durations(logs: Path) -> dict:
+    try:
+        return json.loads((logs / "durations.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _typical(logs: Path, key: str) -> dict:
+    """Типова тривалість і довжина журналу успішних запусків цієї самої операції (медіана останніх п'яти)."""
+    runs = _durations(logs).get(key) or []
+    if not runs:
+        return {}
+    med = lambda xs: sorted(xs)[len(xs) // 2]  # noqa: E731
+    return {"seconds": med([r["seconds"] for r in runs]), "lines": med([r.get("lines", 0) for r in runs])}
+
+
+def _remember_run(logs: Path, key: str, seconds: float, lines: int) -> None:
+    with _durations_lock:
+        d = _durations(logs)
+        d[key] = (d.get(key) or [])[-4:] + [{"seconds": round(seconds), "lines": lines}]
+        try:
+            (logs / "durations.json").write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _check_timeout(logs: Path, key: str, override: int) -> tuple[int, str]:
+    if override:
+        return max(60, min(int(override), 4 * 3600)), f"check_timeout={int(override)}"
+    t = _typical(logs, key).get("seconds")
+    if t:
+        return max(CHECK_TIMEOUT_MIN, round(3 * t)), f"3× від типового {round(t)} с, мінімум {CHECK_TIMEOUT_MIN} с"
+    return CHECK_TIMEOUT_DEFAULT, "типового часу для цієї перевірки ще немає"
+
+
+def _load_summary(text: str) -> tuple[dict, list[str], str]:
+    """Сотні рядків «Об'єкт змінено» / «Реєстрацію змінено» → лічильники; нові обʼєкти — списком; решта — як є."""
+    new, changed, reg, rest = [], 0, 0, []
+    for ln in text.splitlines():
+        if LOAD_NEW.match(ln):
+            new.append(ln.split(":", 1)[-1].strip() if ":" in ln else ln.strip())
+        elif LOAD_CHANGED.match(ln):
+            changed += 1
+        elif LOAD_REG.match(ln):
+            reg += 1
+        elif ln.strip():
+            rest.append(ln)
+    return {"нових": len(new), "змінених": changed, "реєстрацію змінено": reg}, new, "\n".join(rest)
+
+
 def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, extra: dict,
-                    check: dict | None = None) -> dict:
-    """Операція Конфігуратора у фоні. check: для kind="check" (або після успішного завантаження) —
-    {"ops": [...], "baseline": "compare|save|ignore"}: журнал перевірки зводиться до списку помилок."""
+                    check: dict | None = None, steps: list[tuple[str, list[str]]] | None = None) -> dict:
+    """Операція Конфігуратора у фоні, по етапах (steps: [(етап, ops)], за замовчуванням один етап kind).
+    check: для kind="check" (або після успішного завантаження) — {"ops": [...], "baseline": "compare|save|ignore",
+    "limit": N, "timeout": секунд або 0}: журнал перевірки зводиться до списку помилок, а зависла перевірка
+    завершується за таймаутом (Міст зупиняє лише свій процес)."""
     import subprocess
     _ensure_idle(base)
     jid = f"{kind}-{base}-{_stamp()}"
@@ -1228,38 +1365,106 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
            "started": dt.datetime.now().isoformat(timespec="seconds"), "log_file": str(log), **extra}
     _jobs[jid] = job
     secret = db.get("password") or ""
+    steps = steps or [(kind, ops)]
 
-    def launch(step_ops: list[str], step_log: Path) -> tuple[bool, str]:
-        try:
-            p = subprocess.run(_designer_cmd(db, step_ops, step_log), capture_output=True, timeout=4 * 3600,
-                               creationflags=0x08000000)  # CREATE_NO_WINDOW
-            ok, text = p.returncode == 0, _read_log(step_log)
-            job["exit_code"] = p.returncode
-        except Exception as e:  # noqa: BLE001
-            ok, text = False, str(e)
-        return ok, text.replace(secret, "***") if secret else text
+    def stage(name: str, step_log: Path | None = None) -> None:
+        job["stage"] = name
+        job["stage_started"] = dt.datetime.now().isoformat(timespec="seconds")
+        job["_stage_t"] = time.time()
+        job["_live_log"] = str(step_log) if step_log else ""
+
+    def launch(step_ops: list[str], step_log: Path, timeout: int) -> tuple[bool, str, int | None, bool]:
+        for attempt in (1, 2):
+            t0, code, timed_out, err = time.time(), None, False, ""
+            try:
+                proc = subprocess.Popen(_designer_cmd(db, step_ops, step_log), stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        creationflags=0x08000000)  # CREATE_NO_WINDOW
+                job["_pid"] = proc.pid
+                try:
+                    code = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    _kill_tree(proc.pid)
+                    try:
+                        code = proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        code = None
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+            finally:
+                job.pop("_pid", None)
+            text = err or _read_log(step_log)
+            if attempt == 1 and code in ACCESS_VIOLATION and time.time() - t0 < 60 and not text.strip():
+                job.setdefault("retried", []).append(
+                    f"{job.get('stage')}: платформа впала на старті (код 0xC0000005, журнал порожній), запуск повторено")
+                time.sleep(5)
+                continue
+            break
+        job["exit_code"] = code
+        if code in ACCESS_VIOLATION and not text.strip():
+            job["hint"] = ("Платформа 1С впала на старті (0xC0000005) двічі поспіль. Так буває одразу після іншої "
+                           "операції Конфігуратора або зупинки процесу 1С: зачекайте хвилину й повторіть виклик.")
+        text = text.replace(secret, "***") if secret else text
+        return code == 0 and not timed_out, text, code, timed_out
+
+    def run_check(holder: dict, clog: Path) -> str:
+        key = f"{base}|{' '.join(check['ops'])}"
+        timeout, why = _check_timeout(logs, key, check.get("timeout") or 0)
+        holder["timeout"] = timeout
+        typical = _typical(logs, key)
+        if typical:
+            holder["typical"] = {"seconds": typical["seconds"], "log_lines": typical["lines"]}
+        stage("check", clog)
+        t0 = time.time()
+        ok, text, code, timed_out = launch(check["ops"], clog, timeout)
+        holder["log"] = text[-1500:]
+        _summarize_check(holder, text, ok, check["baseline"], _baseline_file(logs, base, check["ops"]),
+                         check.get("limit", 40), code)
+        if timed_out:
+            modes = " ".join(check["ops"][1:])
+            holder["result"] = (f"перевірка не завершилася за {timeout} с ({why}), режими {modes}. Міст зупинив свій "
+                                f"процес 1С. Журнал зупинився на {holder.get('log_lines', 0)} рядках"
+                                + (f" (зазвичай {typical['lines']})" if typical.get("lines") else "")
+                                + ". Повторіть перевірку; якщо зависне знову, перевірте режими окремо (modes=[...]) "
+                                "або задайте більший check_timeout")
+            return "check_timeout"
+        if ok:
+            _remember_run(logs, key, time.time() - t0, holder.get("log_lines", 0))
+        return "done" if ok else "error"
 
     def run():
         t0 = time.time()
         # state змінюємо лише наприкінці: доки триває перевірка після завантаження, операція ще «running»
         if kind == "check":
-            ok, text = launch(ops, log)
-            job["log"] = text[-1500:]
-            _summarize_check(job, text, ok, check["baseline"], _baseline_file(logs, base, check["ops"]))
-            state = "done" if ok else "error"
+            state = run_check(job, log)
         else:
-            ok, text = launch(ops, log)
-            job["log"] = text[-(1500 if ok else 4000):]
+            texts, ok = [], True
+            for i, (name, sops) in enumerate(steps):
+                slog = log if i == 0 else logs / f"{jid}-{name}.log"
+                stage(name, slog)
+                ok, text, _code, _ = launch(sops, slog, 4 * 3600)
+                texts.append(text)
+                if not ok:
+                    break
+            full = "\n".join(t for t in texts if t.strip())
+            if kind == "load":
+                summary, new_objects, full = _load_summary(full)
+                job["load_summary"] = summary
+                if new_objects:
+                    job["new_objects"] = new_objects[:30] + ([f"… ще {len(new_objects) - 30}"] if len(new_objects) > 30 else [])
+            job["log"] = full[-(1500 if ok else 4000):]
             state = "done" if ok else "error"
             if ok and check:
-                clog = logs / f"{jid}-check.log"
-                job["check"] = c = {"modes": check["ops"][1:], "log_file": str(clog), "state": "running"}
-                cok, ctext = launch(check["ops"], clog)
-                c["log"] = ctext[-1500:]
-                _summarize_check(c, ctext, cok, check["baseline"], _baseline_file(logs, base, check["ops"]))
-                c["state"] = "done" if cok else "error"
-                if not cok:
-                    state = "check_failed"
+                job["check"] = c = {"modes": check["ops"][1:], "log_file": str(logs / f"{jid}-check.log"),
+                                    "state": "running"}
+                cstate = run_check(c, logs / f"{jid}-check.log")
+                c["state"] = cstate
+                if cstate != "done":
+                    state = "check_timeout" if cstate == "check_timeout" else "check_failed"
+        job["stage"] = "done"
+        job.pop("_stage_t", None)
+        job.pop("_live_log", None)
         job["seconds"] = round(time.time() - t0)
         job["state"] = state
         audit({"tool": f"designer_{kind}", "base": base, "result": job["state"], "seconds": job["seconds"]})
@@ -1268,23 +1473,73 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
     return job
 
 
-async def _designer_wait(job: dict, wait: int) -> dict:
-    end = time.time() + max(0, min(int(wait), 600))
+def _log_tail(path: str, n: int = 3) -> tuple[list[str], int]:
+    """Останні рядки журналу, що ще пишеться (без рядків «Об'єкт змінено» — їх сотні)."""
+    try:
+        text = _read_log(Path(path))
+    except Exception:  # noqa: BLE001
+        return [], 0
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    useful = [ln for ln in lines if not (LOAD_CHANGED.match(ln) or LOAD_REG.match(ln))]
+    return [ln[:300] for ln in useful[-n:]], len(lines)
+
+
+COMPACT_DROP_LOG = ("load", "check", "dump")
+
+
+def _view(job: dict, verbose: bool = False) -> dict:
+    """Що бачить агент. Без verbose — стисло: етап, час, кінець журналу, підсумки й лише нові помилки."""
+    res = {k: v for k, v in job.items() if not k.startswith("_")}
+    if job["state"] == "running" and job.get("_stage_t"):
+        res["stage_text"] = STAGE_TEXT.get(job.get("stage", ""), job.get("stage", ""))
+        res["stage_seconds"] = round(time.time() - job["_stage_t"])
+        if job.get("_live_log"):
+            tail, lines = _log_tail(job["_live_log"])
+            res["log_tail"], res["log_lines_now"] = tail, lines
+    try:
+        res["elapsed"] = round((dt.datetime.now() - dt.datetime.fromisoformat(job["started"])).total_seconds())
+    except Exception:  # noqa: BLE001
+        pass
+    if verbose or job["kind"] == "enterprise":
+        return res
+    if isinstance(res.get("files"), list):
+        res["files_count"] = len(res.pop("files"))
+    if job["kind"] in COMPACT_DROP_LOG:
+        if job["state"] in ("done", "check_failed", "check_timeout"):
+            res.pop("log", None)  # підсумки вже в load_summary / errors; повний журнал — у log_file
+        elif job["state"] == "running":
+            res.pop("log", None)
+        elif res.get("log"):
+            res["log"] = "\n".join(res["log"].splitlines()[-20:])
+    if isinstance(res.get("check"), dict):
+        c = {k: v for k, v in res["check"].items() if k != "log" or res["check"].get("state") == "error"}
+        res["check"] = c
+    return res
+
+
+async def _designer_wait(job: dict, wait: int, verbose: bool = False) -> dict:
+    """Чекає до зміни стану (state) або до wait секунд (не більше 600)."""
+    t0 = time.time()
+    end = t0 + max(0, min(int(wait), 600))
     while job["state"] == "running" and time.time() < end:
         await asyncio.sleep(1)
-    res = dict(job)
+    res = _view(job, verbose)
+    res["waited"] = round(time.time() - t0)
     if res["state"] == "running":
         if job["kind"] == "enterprise":
-            res["hint"] = (f"Ще виконується. Перевіряйте enterprise_status(\"{job['job']}\") раз на хвилину. "
+            res["hint"] = (f"Ще виконується. Чекайте далі: enterprise_status(\"{job['job']}\", wait=600). "
                            + UNSAFE_WARNING_HINT)
         else:
-            res["hint"] = f"Ще виконується. Перевіряйте designer_status(\"{job['job']}\") раз на хвилину."
+            res["hint"] = (f"Ще виконується ({res.get('stage_text', '')}). Чекайте далі: "
+                           f"designer_status(\"{job['job']}\", wait=600) — виклик повертається, щойно операція "
+                           "завершиться, або через 10 хв.")
     return res
 
 
 @mcp.tool()
 async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", extension: str = "",
-                        objects: list[str] | None = None, overwrite_local: bool = False, wait: int = 110) -> dict:
+                        objects: list[str] | None = None, overwrite_local: bool = False, wait: int = 110,
+                        verbose: bool = False) -> dict:
     """Вивантажити конфігурацію бази в XML (Конфігуратор /DumpConfigToFiles). Пароль бази Міст підставляє сам,
     НЕ просіть його в користувача. Потрібен рівень config_access ≥ read.
     target_dir: за замовчуванням <project_dir>\\src\\cf (для розширення <project_dir>\\src\\cfe\\<імʼя>).
@@ -1319,14 +1574,15 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
             ops += ["-Extension", ext]
         job = _designer_start(base, "dump", db, ops, logs, {"dir": str(out), "mode": kind, "extension": ext,
                                                             "overwrite_local": overwrite_local})
-        return await _designer_wait(job, wait)
+        return await _designer_wait(job, wait, verbose)
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
 
 @mcp.tool()
 async def designer_check(base: str, modes: list[str] | None = None, full: bool = False, extension: str = "",
-                         baseline: str = "compare", wait: int = 110) -> dict:
+                         baseline: str = "compare", limit: int = 40, check_timeout: int = 0, wait: int = 110,
+                         verbose: bool = False) -> dict:
     """Синтакс-контроль модулів платформою (/CheckModules) у базі. Пароль Міст підставляє сам.
     modes: за замовчуванням за типом форм бази: звичайні → -ThickClientOrdinaryApplication -Server -ExternalConnection,
     керовані → -ThinClient -Server -ExternalConnection. Свої режими виберіть із переліку: -ThinClient -WebClient -Server
@@ -1334,9 +1590,14 @@ async def designer_check(base: str, modes: list[str] | None = None, full: bool =
     full=true запускає повну перевірку конфігурації (/CheckConfig з -ConfigLogIntegrity -IncorrectReferences): довше,
     але знаходить биті посилання й помилки метаданих. extension: перевірити розширення.
     Перевіряється конфігурація В БАЗІ: після правок у файлах завантажте їх designer_load (можна одразу check=true).
-    Відповідь містить не журнал, а список помилок errors. baseline: "compare" (за замовчуванням) — лише помилки,
-    яких не було в збереженому базовому рівні; "save" — запамʼятати поточний стан як базовий (робіть це ДО своїх
-    правок); "ignore" — усі помилки. Повний журнал — у log_file."""
+    Відповідь містить не журнал, а список помилок errors (не більше limit), їх кількість errors_total і log_lines —
+    кількість рядків журналу. baseline: "compare" (за замовчуванням) — лише помилки, яких не було в збереженому
+    базовому рівні (якщо рівня ще немає, лише кількість); "save" — запамʼятати поточний стан як базовий (робіть це
+    ДО своїх правок; теж лише кількість); "ignore" — усі помилки. Повний журнал — у log_file.
+    check_timeout: секунд до примусового завершення зависної перевірки (за замовчуванням 3× від типового часу цієї
+    перевірки, не менше 10 хв; без історії 30 хв); тоді state = "check_timeout" і пояснення в result.
+    Поки триває: stage, stage_seconds, log_tail (останні рядки), log_lines_now; typical — звичні час і довжина журналу.
+    wait: скільки секунд чекати завершення (далі designer_status). verbose=true — повна відповідь."""
     try:
         if baseline not in BASELINE_MODES:
             raise BridgeError("baseline: compare | save | ignore")
@@ -1354,8 +1615,8 @@ async def designer_check(base: str, modes: list[str] | None = None, full: bool =
         ops = ["/CheckConfig" if full else "/CheckModules", *modes] + (["-Extension", ext] if ext else [])
         job = _designer_start(base, "check", db, ops, logs,
                               {"modes": modes, "forms": kind or "задано вручну", "full": full, "extension": ext},
-                              check={"ops": ops, "baseline": baseline})
-        return await _designer_wait(job, wait)
+                              check={"ops": ops, "baseline": baseline, "limit": limit, "timeout": check_timeout})
+        return await _designer_wait(job, wait, verbose)
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
@@ -1386,18 +1647,44 @@ def _check_root_partial(src: Path, lst: list[str], ext: str) -> None:
             "й повторіть; після завантаження звірте корінь: designer_dump(base, objects=[\"Configuration\"]).")
 
 
+FORM_PART = re.compile(r"^(.*/Ext/Form)/.+$", re.I)
+
+
+def _form_parts(src: Path, lst: list[str]) -> tuple[list[str], list[str]]:
+    """Модуль і інші файли всередині …/Ext/Form/ платформа окремо не приймає («Невідомий обʼєкт метаданих
+    ….Form.Ф.Ext»): вони вантажаться разом з Form.xml (керована форма) або Form.bin (звичайна)."""
+    out: list[str] = []
+    replaced: list[str] = []
+    for f in lst:
+        m = FORM_PART.match(f)
+        if m:
+            form = next((m.group(1) + x for x in (".xml", ".bin") if (src / (m.group(1) + x)).exists()), "")
+            if not form:
+                raise BridgeError(f"{f}: модуль форми вантажиться разом з Form.xml, а його в {src / m.group(1)}.xml немає")
+            replaced.append(f"{f} → {form}")
+            f = form
+        if f not in out:
+            out.append(f)
+    return out, replaced
+
+
 @mcp.tool()
 async def designer_load(base: str, files: list[str] | None = None, source_dir: str = "", update_db: bool = False,
-                        extension: str = "", check: bool = False, wait: int = 110) -> dict:
+                        extension: str = "", check: bool = False, check_timeout: int = 0, wait: int = 110,
+                        verbose: bool = False) -> dict:
     """Завантажити XML-файли в конфігурацію копії (/LoadConfigFromFiles), за потреби одразу оновити БД (/UpdateDBCfg).
     Потрібен config_access = load. Перед цим зробіть обовʼязкові перевірки з project_info (BSL LS тощо) і коміт.
     files: відносні шляхи для часткового завантаження (напр. "CommonModules/Х/Ext/Module.bsl", "Catalogs/Y.xml");
     без files завантажується весь каталог. source_dir: за замовчуванням <project_dir>\\src\\cf.
     extension: завантажити розширення (з <project_dir>\\src\\cfe\\<імʼя>); якщо його ще немає в базі, воно буде створене.
     Для розширень потрібен ще дозвіл «встановлювати розширення» (extensions = true).
-    update_db=true оновлює БД у тому самому запуску, окремого виклику не треба.
+    Модуль форми (…/Forms/Ф/Ext/Form/Module.bsl) окремо не вантажиться: Міст сам замінить його на Form.xml форми.
+    update_db=true оновлює БД одразу після завантаження, окремого виклику не треба.
     check=true після успішного завантаження запускає синтакс-контроль (як designer_check з baseline="compare")
-    і повертає лише нові помилки в полі check.
+    і повертає в полі check лише нові помилки; check_timeout — як у designer_check.
+    Етапи видно в stage: load → update_db → check → done. Після завантаження load_summary («нових: N, змінених: M»)
+    і new_objects. Стан check_timeout — перевірка зависла й зупинена; check_failed — у перевірці є помилки.
+    Якщо платформа впала на старті (код 0xC0000005, журнал порожній), Міст один раз повторює запуск (поле retried).
     Перед завантаженням Міст шукає повтори UUID (обʼєкт чи реквізит скопійовано без нових UUID): платформа
     на них відповідає лише «Помилка перетворення даних XML» без місця.
     COM-зʼєднання з базою Міст закриває сам."""
@@ -1415,6 +1702,9 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
         if files:
             skip = re.compile(r"(ParentConfigurations\.bin|ConfigDumpInfo\.xml)$", re.I)
             lst = [f.strip().replace("\\", "/") for f in files if f.strip() and not skip.search(f.strip())]
+            lst, replaced = _form_parts(src, lst)
+            if replaced:
+                extra["files_replaced"] = replaced
             missing = [f for f in lst if not (src / f).exists()]
             if missing:
                 raise BridgeError(f"файлів немає у {src}: {missing[:10]}")
@@ -1433,15 +1723,21 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
         if note:
             extra["uuid_check"] = note
         ops += ["-Format", "Hierarchical"] + (["-Extension", ext] if ext else [])
-        ops += ["/UpdateDBCfg"] if update_db else []  # для розширення теж без -Extension: двічі в рядку платформа не приймає
+        if update_db and ext:  # розширення: в одному запуску, без другого -Extension (двічі платформа не приймає)
+            steps = [("load_update_db", ops + ["/UpdateDBCfg"])]
+        elif update_db:  # окремими запусками: видно, на якому етапі операція
+            steps = [("load", ops), ("update_db", ["/UpdateDBCfg"])]
+        else:
+            steps = [("load", ops)]
         extra["extension"] = ext
         chk = None
         if check:
             modes = _default_modes(await _run(_forms_kind, base, db, v))
-            chk = {"ops": ["/CheckModules", *modes] + (["-Extension", ext] if ext else []), "baseline": "compare"}
+            chk = {"ops": ["/CheckModules", *modes] + (["-Extension", ext] if ext else []), "baseline": "compare",
+                   "timeout": check_timeout}
         await _run(_disconnect, base)
-        job = _designer_start(base, "load", db, ops, logs, extra, check=chk)
-        return await _designer_wait(job, wait)
+        job = _designer_start(base, "load", db, ops, logs, extra, check=chk, steps=steps)
+        return await _designer_wait(job, wait, verbose)
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
@@ -1454,21 +1750,24 @@ async def designer_extensions(base: str, wait: int = 60) -> dict:
         job = _designer_start(base, "extensions", db, ["/DumpDBCfgList", "-AllExtensions"], logs, {})
         res = await _designer_wait(job, wait)
         if res["state"] == "done":
-            res["extensions"] = [ln.strip() for ln in (res.get("log") or "").splitlines() if ln.strip()]
+            res["extensions"] = [ln.strip() for ln in (job.get("log") or "").splitlines() if ln.strip()]
         return res
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
 
 @mcp.tool()
-async def designer_status(job: str = "", wait: int = 60) -> dict:
-    """Стан операції Конфігуратора (designer_dump / designer_check / designer_load). Без job повертає список операцій."""
+async def designer_status(job: str = "", wait: int = 300, verbose: bool = False) -> dict:
+    """Стан операції Конфігуратора (designer_dump / designer_check / designer_load). Без job повертає список операцій.
+    wait: чекати до завершення операції, але не довше wait секунд (максимум 600). Відповідь стисла: state, stage
+    (load / update_db / check / done), stage_seconds, elapsed, log_tail — останні рядки журналу, підсумки й лише
+    нові помилки. verbose=true — усе, зокрема повний список files і хвіст журналу."""
     if not job:
-        return {"jobs": [{k: j[k] for k in ("job", "base", "kind", "state", "started")} for j in _jobs.values()]}
+        return {"jobs": [{k: j.get(k) for k in ("job", "base", "kind", "state", "stage", "started")} for j in _jobs.values()]}
     j = _jobs.get(job)
     if not j:
         return {"error": f"операції '{job}' немає (Міст міг перезапуститися). Запустіть її знову"}
-    return await _designer_wait(j, wait)
+    return await _designer_wait(j, wait, verbose)
 
 
 # ───────────────────────────── зовнішні обробки й звіти: розбирання, збирання, перевірка ─────────────────────────────
@@ -1712,6 +2011,18 @@ def _enterprise_start(base: str, db: dict, logs: Path, run: dict, timeout: int, 
         text = _read_log(f)
         return (text.replace(secret, "***") if secret else text)[-n:]
 
+    def head_tail(f: Path, n: int = 3000, head_lines: int = 20) -> dict:
+        """Короткий журнал — повністю; довгий — перші рядки (там зазвичай підсумок і лічильники) і кінець
+        цілими рядками."""
+        text = _read_log(f)
+        text = text.replace(secret, "***") if secret else text
+        if len(text) <= n:
+            return {"log": text}
+        lines = text.splitlines()
+        end = text[-n:].split("\n", 1)[-1]
+        return {"log_head": "\n".join(lines[:head_lines])[:3000], "log_tail": end,
+                "log_truncated": f"журнал довгий ({len(lines)} рядків): показано початок і кінець, повний — у log_file"}
+
     def run_it():
         t0 = time.time()
         state, code = "error", None
@@ -1732,7 +2043,7 @@ def _enterprise_start(base: str, db: dict, logs: Path, run: dict, timeout: int, 
             job["error"] = str(e).replace(secret, "***") if secret else str(e)
         after = _dir_state(xdir)
         changed = sorted(k for k, v in after.items() if before.get(k) != v)
-        job.update(exit_code=code, log=tail(log, 3000), platform_log=tail(out_log, 1500),
+        job.update(exit_code=code, **head_tail(log), platform_log=tail(out_log, 1500),
                    files=changed[:200], files_more=max(0, len(changed) - 200), seconds=round(time.time() - t0))
         if state == "timeout":
             job["hint"] = (f"1С не завершилася за {timeout} с, Міст завершив лише свій процес. Обробка має сама викликати "
@@ -1773,7 +2084,8 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
     і САМА завершує 1С (ЗавершитьРаботуСистемы(Ложь)). Шаблон — у скілі bas-change.
     mode: auto (за основним режимом бази) | ordinary | managed. timeout: секунд до примусового завершення
     (Міст завершує лише свій процес). wait: скільки секунд чекати дозволу й результату (далі enterprise_status).
-    Повертає state, exit_code, хвіст логу обробки (log) і платформи (platform_log), files — нові й змінені файли
+    Повертає state, exit_code, лог обробки (log; якщо він довгий — log_head з першими рядками, log_tail з кінцем
+    і log_truncated, повний файл у log_file), хвіст журналу платформи (platform_log), files — нові й змінені файли
     в каталозі обміну. Пароль бази Міст підставляє сам: не просіть його.
     1С може спершу показати «Попередження безпеки» для зовнішньої обробки: «Так» натискає людина у вікні 1С."""
     try:

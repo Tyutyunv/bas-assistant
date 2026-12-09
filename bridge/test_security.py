@@ -390,6 +390,11 @@ from pathlib import Path
 _, log, xdir, param = sys.argv[1].split("|", 3)
 if param == "hang":
     time.sleep(300)
+if param in ("crashonce", "stuckonce") and not Path(xdir, "seen-" + param).exists():  # лише перший запуск
+    Path(xdir, "seen-" + param).write_text("1", encoding="utf-8")
+    if param == "crashonce":
+        sys.exit(-1073741819)  # 0xC0000005, лог порожній
+    time.sleep(300)
 Path(xdir, "out.txt").write_text(param, encoding="utf-8")
 Path(log).write_text("OK " + param + " " + sys.argv[2], encoding="utf-8")  # ніби платформа вивела пароль
 '''
@@ -433,6 +438,19 @@ class EnterpriseRun(unittest.TestCase):
         self.assertTrue(r.get("needs_approval"), r)
         bc.resolve_request(r["request"], True)
         return self.call(param, wait=60, **kw)
+
+    def test_crash_on_start_is_retried_once(self):
+        self.base(run_epf="free")
+        r = self.call("crashonce", wait=60)
+        self.assertEqual(r["state"], "done", r)
+        self.assertIn("0xC0000005", r["retried"][0])
+
+    def test_stuck_start_is_retried_once(self):
+        self.base(run_epf="free")
+        r = self.call("stuckonce", wait=120, start_timeout=30)
+        self.assertEqual(r["state"], "done", r)
+        self.assertIn("порожнім", r["retried"][0])
+        self.assertIn("OK stuckonce", r["log"])
 
     def test_off_refuses_without_request(self):
         self.base(run_epf="off")

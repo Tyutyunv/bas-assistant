@@ -1988,7 +1988,11 @@ def _kill_tree(pid: int) -> None:
     subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
 
 
-def _enterprise_start(base: str, db: dict, logs: Path, run: dict, timeout: int, approval: str) -> dict:
+START_STUCK_MIN = 120  # не раніше: 1С із великою конфігурацією стартує хвилину й більше
+
+
+def _enterprise_start(base: str, db: dict, logs: Path, run: dict, timeout: int, approval: str,
+                      start_timeout: int = 0) -> dict:
     import subprocess
     _ensure_idle(base)
     jid = f"enterprise-{base}-{_stamp()}"
@@ -2023,24 +2027,71 @@ def _enterprise_start(base: str, db: dict, logs: Path, run: dict, timeout: int, 
         return {"log_head": "\n".join(lines[:head_lines])[:3000], "log_tail": end,
                 "log_truncated": f"журнал довгий ({len(lines)} рядків): показано початок і кінець, повний — у log_file"}
 
-    def run_it():
-        t0 = time.time()
-        state, code = "error", None
+    def log_empty() -> bool:
+        try:
+            return not log.exists() or log.stat().st_size == 0
+        except OSError:
+            return True
+
+    def attempt(limit: int) -> tuple[str, int | None, float]:
+        """Один запуск 1С. Стан: done | error | timeout | stuck (лог порожній довше limit секунд)."""
+        t0, code, state = time.time(), None, "error"
+        for f in (log, out_log):  # порожній лог має означати саме цей запуск
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
         try:
             proc = subprocess.Popen(cmd, creationflags=0x08000000)
             job["pid"] = proc.pid
-            try:
-                code = proc.wait(timeout=timeout)
-                state = "done" if code == 0 else "error"
-            except subprocess.TimeoutExpired:
-                _kill_tree(proc.pid)
+            while True:
                 try:
-                    code = proc.wait(timeout=30)
+                    code = proc.wait(timeout=2)
+                    state = "done" if code == 0 else "error"
+                    break
                 except subprocess.TimeoutExpired:
-                    code = None
-                state = "timeout"
+                    pass
+                spent = time.time() - t0
+                if spent > timeout or (limit and spent > limit and log_empty()):
+                    _kill_tree(proc.pid)
+                    try:
+                        code = proc.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        code = None
+                    state = "timeout" if spent > timeout else "stuck"
+                    break
         except Exception as e:  # noqa: BLE001
             job["error"] = str(e).replace(secret, "***") if secret else str(e)
+        finally:
+            job.pop("pid", None)
+        return state, code, time.time() - t0
+
+    def run_it():
+        t0 = time.time()
+        key = f"{base}|enterprise|{run['epf']}"
+        typical = _typical(logs, key).get("seconds")
+        limit = start_timeout or (max(START_STUCK_MIN, 4 * typical) if typical else 0)
+        job["start_timeout"] = limit or "немає (ще не відомо, скільки триває ця обробка)"
+        for n in (1, 2):
+            state, code, spent = attempt(limit)
+            crashed = code in ACCESS_VIOLATION and spent < 60 and log_empty()
+            if n == 1 and (crashed or state == "stuck"):
+                job.setdefault("retried", []).append(
+                    "1С впала на старті (код 0xC0000005, лог порожній)" if crashed else
+                    f"лог обробки лишався порожнім {round(spent)} с, Міст завершив свій процес 1С")
+                job["retried"][-1] += ", запуск повторено"
+                time.sleep(5)
+                continue
+            break
+        if state == "done":
+            _remember_run(logs, key, spent, 0)
+        elif state == "stuck":
+            state = "start_timeout"
+            job["hint"] = (f"Двічі поспіль лог обробки лишався порожнім понад {limit} с. Якщо 1С показала "
+                           "«Попередження безпеки», «Так» натискає людина. Інакше перевірте, що обробка першим "
+                           "кроком пише рядок у лог (шаблон у скілі bas-change), і повторіть виклик.")
+        elif code in ACCESS_VIOLATION:
+            job["hint"] = "1С двічі поспіль впала на старті (0xC0000005). Зачекайте хвилину й повторіть виклик."
         after = _dir_state(xdir)
         changed = sorted(k for k, v in after.items() if before.get(k) != v)
         job.update(exit_code=code, **head_tail(log), platform_log=tail(out_log, 1500),
@@ -2068,7 +2119,7 @@ def _ask_epf_approval(base: str, run: dict) -> tuple[str, bool]:
 
 @mcp.tool()
 async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto", timeout: int = 600,
-                         wait: int = 100) -> dict:
+                         start_timeout: int = 0, wait: int = 100) -> dict:
     """Запустити зовнішню обробку в клієнті 1С:Підприємство на КОПІЇ (1cv8 ENTERPRISE /Execute). Для дій, які
     можливі лише на клієнті й з файлами: Конвертація даних 2.1, вивантаження/завантаження правил обміну тощо.
     Для зміни даних кодом використовуйте preview_code/apply_code, а не цей інструмент.
@@ -2084,6 +2135,10 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
     і САМА завершує 1С (ЗавершитьРаботуСистемы(Ложь)). Шаблон — у скілі bas-change.
     mode: auto (за основним режимом бази) | ordinary | managed. timeout: секунд до примусового завершення
     (Міст завершує лише свій процес). wait: скільки секунд чекати дозволу й результату (далі enterprise_status).
+    Зависання на старті: якщо лог обробки лишається порожнім довше start_timeout секунд (за замовчуванням 4× від
+    звичного часу цієї обробки, не менше 120 с; для нової обробки — вимкнено), Міст завершує свій процес 1С і один
+    раз повторює запуск. Так само один раз повторює, якщо 1С впала на старті (0xC0000005). Повтори — у полі retried,
+    а двічі порожній лог дає state = "start_timeout". Тому обробка має ПЕРШИМ кроком записати рядок у лог (шаблон).
     Повертає state, exit_code, лог обробки (log; якщо він довгий — log_head з першими рядками, log_tail з кінцем
     і log_truncated, повний файл у log_file), хвіст журналу платформи (platform_log), files — нові й змінені файли
     в каталозі обміну. Пароль бази Міст підставляє сам: не просіть його.
@@ -2140,7 +2195,10 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
                 raise BridgeError("файл обробки змінився після дозволу, тому нічого не запущено. Повторіть виклик")
             await asyncio.to_thread(bc.consume_epf_request, rid, base, rel, sha, param)
             approval = f"request {rid}"
-        job = _enterprise_start(base, db, logs, run, timeout, approval)
+        start_timeout = max(0, min(int(start_timeout), timeout))
+        if 0 < start_timeout < 30:
+            raise BridgeError("start_timeout: щонайменше 30 с (1С стартує не миттєво) або 0 — за звичним часом обробки")
+        job = _enterprise_start(base, db, logs, run, timeout, approval, start_timeout)
         return await _designer_wait(job, max(1, int(end - time.monotonic())))
     except Exception as e:  # noqa: BLE001
         audit({"tool": "enterprise_run", "base": base, "epf": epf, "param": str(param)[:500], "error": str(e)})

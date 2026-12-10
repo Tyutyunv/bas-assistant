@@ -58,6 +58,29 @@ class Helpers(unittest.TestCase):
         self.assertEqual(b._check_timeout(logs, "k", 120)[0], 120)
         self.assertEqual(b._typical(logs, "k")["lines"], 92)
 
+    def test_query_hints(self):
+        h = " ".join(b._query_hints("ВЫБРАТЬ Т.Ссылка КАК В, Т.Код КАК К ИЗ Справочник.Х КАК Т", "Синтаксична помилка"))
+        self.assertIn("В, К", h)
+        self.assertIn("ПОДОБНО", " ".join(b._query_hints("ГДЕ Т.ИмяПредопределенныхДанных ПОДОБНО \"%А%\"", "")))
+        self.assertIn("ПРЕДСТАВЛЕНИЕ", " ".join(b._query_hints("ВЫБРАТЬ ПРЕДСТАВЛЕНИЕ(Т.Ссылка) + \"x\"", "")))
+        self.assertIn("ВЫРАЗИТЬ", " ".join(b._query_hints("ГДЕ Т.Коммент = &К", "Неограниченной длины строки")))
+        self.assertEqual(b._query_hints("ВЫБРАТЬ Т.Код КАК Код ИЗ Справочник.Х КАК Т", "щось"), [])
+
+    def test_git_identity_is_set_only_locally_and_only_if_missing(self):
+        import os
+        import subprocess
+        import bas_project
+        repo = TMP / "repo"
+        repo.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": str(TMP / "noglobal"), "GIT_CONFIG_NOSYSTEM": "1"}
+        with mock.patch.dict(os.environ, env):
+            self.assertIn("user.email", bas_project._git_identity(repo))
+            self.assertEqual(bas_project._git_identity(repo), "")  # уже задано — не чіпаємо
+            got = subprocess.run(["git", "-C", str(repo), "config", "--local", "user.email"], capture_output=True,
+                                 text=True).stdout.strip()
+        self.assertEqual(got, bas_project.GIT_EMAIL)
+
     def test_unknown_parameter_is_an_error(self):
         from mcp.server.fastmcp.exceptions import ToolError
         with self.assertRaises(ToolError) as e:
@@ -100,6 +123,13 @@ class Jobs(unittest.TestCase):
         r = self.start("dump", ["/Dump"])
         self.assertEqual(r["state"], "done", r)
         self.assertEqual(len(r["retried"]), 1)
+
+    def test_crash_with_log_text_is_retried_on_load(self):
+        self.plan = {"/Load": [(-1073741819, "Завантаження конфігурації...", 0), (0, "", 0)]}
+        r = self.start("load", ["/Load"], steps=[("load", ["/Load"])])
+        self.assertEqual(r["state"], "done", r)
+        self.assertIn("load", r["retried"][0])
+        self.assertIn("load_note", r)  # платформа не вивела рядків про зміни — це пояснено
 
     def test_hung_check_is_stopped(self):
         self.plan = {"/CheckModules": [(0, "рядок 1\n", 30)]}

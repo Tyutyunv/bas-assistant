@@ -454,6 +454,32 @@ def _describe(base: str, db: dict, full_name: str, full_types: bool = False, onl
 
 
 
+QUERY_KEYWORDS = {"В", "ИЗ", "ИЛИ", "И", "НЕ", "КАК", "ПО", "ГДЕ", "ДЛЯ", "ВСЕ", "ЕСТЬ", "КОГДА", "ТОГДА", "ИНАЧЕ",
+                  "КОНЕЦ", "ВЫБОР", "МЕЖДУ", "ПОДОБНО", "ИЕРАРХИИ", "ССЫЛКА", "NULL", "ИСТИНА", "ЛОЖЬ", "IN", "AS",
+                  "BY", "OR", "AND", "NOT", "ON", "FROM", "WHERE", "IS", "К", "С", "ИТОГИ", "ОБЩИЕ"}
+QUERY_ALIAS = re.compile(r"\bКАК\s+([A-Za-zА-Яа-яЁёІіЇїЄєҐґ_]+)", re.I)
+
+
+def _query_hints(text: str, err: str) -> list[str]:
+    """Підказки до малозрозумілих помилок мови запитів (за текстом запиту, а не лише за повідомленням)."""
+    hints = []
+    bad = sorted({a for a in QUERY_ALIAS.findall(text) if a.upper() in QUERY_KEYWORDS})
+    if bad:
+        hints.append(f"псевдонім {', '.join(bad)} збігається з ключовим словом мови запитів: перейменуйте "
+                     "(напр. «КАК Вид», «КАК Кнт»)")
+    if re.search(r"ИмяПредопределенныхДанных\s+ПОДОБНО", text, re.I):
+        hints.append("ИмяПредопределенныхДанных не працює з ПОДОБНО: відберіть Предопределенный = ИСТИНА і перевірте "
+                     "імʼя після запиту або порівнюйте через = / В (...)")
+    if re.search(r"ПРЕДСТАВЛЕНИЕ\s*\([^)]*\)\s*\+|\+\s*ПРЕДСТАВЛЕНИЕ\s*\(", text, re.I):
+        hints.append("ПРЕДСТАВЛЕНИЕ() не склеюється з рядком через +: поверніть його окремим полем і склейте вже "
+                     "в результаті, або склеюйте ВЫРАЗИТЬ(Поле КАК СТРОКА(150))")
+    if re.search(r"неограниченн|unlimited length|необмежен", err, re.I) or (
+            re.search(r"сравнени|порівнян|compar", err, re.I) and "=" in text):
+        hints.append("рядок необмеженої довжини не можна порівнювати через = чи групувати: "
+                     "ВЫРАЗИТЬ(Поле КАК СТРОКА(1000)) = &Значение або ПОДОБНО")
+    return hints
+
+
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?)?$")
 
 
@@ -736,7 +762,11 @@ async def run_query(base: str, text: str, params: dict | None = None, limit: int
         return res
     except Exception as e:  # noqa: BLE001
         audit({"tool": "run_query", "base": base, "query": text, "error": str(e)})
-        return _err(e)
+        res = _err(e)
+        hints = _query_hints(text, str(e))
+        if hints:
+            res["hint"] = "Можлива причина: " + "; ".join(hints)
+        return res
 
 
 @mcp.tool()
@@ -1395,9 +1425,12 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
             finally:
                 job.pop("_pid", None)
             text = err or _read_log(step_log)
-            if attempt == 1 and code in ACCESS_VIOLATION and time.time() - t0 < 60 and not text.strip():
+            # операції Конфігуратора можна повторити (завантаження, оновлення БД, перевірка дають той самий результат),
+            # тому повторюємо на будь-якому етапі, навіть якщо платформа встигла щось написати в журнал
+            if attempt == 1 and code in ACCESS_VIOLATION and time.time() - t0 < 120:
                 job.setdefault("retried", []).append(
-                    f"{job.get('stage')}: платформа впала на старті (код 0xC0000005, журнал порожній), запуск повторено")
+                    f"{job.get('stage')}: платформа впала (код 0xC0000005) через {round(time.time() - t0)} с, "
+                    "запуск повторено")
                 time.sleep(5)
                 continue
             break
@@ -1450,7 +1483,15 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
             full = "\n".join(t for t in texts if t.strip())
             if kind == "load":
                 summary, new_objects, full = _load_summary(full)
+                summary["файлів у списку"] = len(job.get("files") or []) or "увесь каталог"
                 job["load_summary"] = summary
+                other = [ln.strip() for ln in full.splitlines() if ln.strip()]
+                if other:
+                    job["log_other"] = [ln[:300] for ln in other[-10:]]
+                if ok and not (summary["нових"] or summary["змінених"] or summary["реєстрацію змінено"]):
+                    job["load_note"] = ("платформа не вивела рядків про нові чи змінені обʼєкти. Так буває, коли "
+                                        "змінено лише макети чи модулі: завантаження все одно виконано (код 0). "
+                                        "Звірити можна designer_dump(base, objects=[...], target_dir=<тимчасова папка>)")
                 if new_objects:
                     job["new_objects"] = new_objects[:30] + ([f"… ще {len(new_objects) - 30}"] if len(new_objects) > 30 else [])
             job["log"] = full[-(1500 if ok else 4000):]

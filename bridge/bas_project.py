@@ -52,9 +52,14 @@ def _block(text: str, body: str) -> str:
     return (text.rstrip() + "\n\n" if text.strip() else "") + block + "\n"
 
 
-def _write_block(p: Path, body: str) -> None:
+def _write_block(p: Path, body: str) -> bool:
+    """Пише лише блок між маркерами й лише коли він змінився (інакше git бачив би зміну без змін). True — змінено."""
     old = p.read_text(encoding="utf-8-sig") if p.exists() else ""
-    p.write_text(_block(old, body), encoding="utf-8")
+    new = _block(old, body)
+    if new == old:
+        return False
+    p.write_text(new, encoding="utf-8")
+    return True
 
 
 def agents_md(v: dict) -> str:
@@ -270,6 +275,34 @@ def _gitignore(project: Path, lines: list[str]) -> None:
         g.write_text(old.rstrip("\n") + ("\n" if old else "") + "# BAS Асистент\n" + "\n".join(add) + "\n", encoding="utf-8")
 
 
+GIT_NAME, GIT_EMAIL = "BAS Асистент", "bas-assistant@localhost"
+
+
+def _git_identity(project: Path) -> str:
+    """Коміт перед правками обовʼязковий, а без автора git його не робить («Please tell me who you are»).
+    Якщо автора не задано ні глобально, ні в репозиторії, прописуємо його лише в цей репозиторій (.git/config).
+    Повертає опис зробленого або ""."""
+    import shutil
+    import subprocess
+    if not (project / ".git").exists() or not shutil.which("git"):
+        return ""
+
+    def get(key: str) -> str:
+        r = subprocess.run(["git", "-C", str(project), "config", key], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, creationflags=0x08000000,
+                           timeout=30)
+        return r.stdout.strip()
+
+    try:
+        missing = [(k, val) for k, val in (("user.name", GIT_NAME), ("user.email", GIT_EMAIL)) if not get(k)]
+        for k, val in missing:
+            subprocess.run(["git", "-C", str(project), "config", "--local", k, val], capture_output=True,
+                           stdin=subprocess.DEVNULL, creationflags=0x08000000, timeout=30, check=True)
+    except Exception:  # noqa: BLE001
+        return ""
+    return f"автор комітів у цьому репозиторії: {', '.join(k for k, _ in missing)}" if missing else ""
+
+
 def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Path, out: dict | None = None) -> dict:
     """out: спільний словник для стану у фоні — written, skipped і step (що робиться зараз)."""
     out = {} if out is None else out
@@ -283,9 +316,16 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
     written, skipped = out.setdefault("written", []), out.setdefault("skipped", [])
 
     out["step"] = "AGENTS.md і CLAUDE.md"
-    _write_block(project / "AGENTS.md", agents_md(v))
-    _write_block(project / "CLAUDE.md", "Правила роботи з цією базою: @AGENTS.md")
+    changed = [n for n, text in (("AGENTS.md", agents_md(v)),
+                                 ("CLAUDE.md", "Правила роботи з цією базою: @AGENTS.md"))
+               if _write_block(project / n, text)]
     written += ["AGENTS.md", "CLAUDE.md"]
+    if changed and (project / ".git").exists():
+        out["note"] = (f"оновлено блок Майстерні в {', '.join(changed)} (між маркерами BAS-Assistant; "
+                       "ваш текст поза ними не змінено). Закомітьте ці файли разом з іншими правками")
+    ident = _git_identity(project)
+    if ident:
+        written.append(f"git config --local ({ident})")
 
     installed = {t["id"].split(":")[0] for t in bc.agent_targets(cfg) if t["installed"]}
     want = {"claude"} | {k for k in SKILL_DIRS if k in installed}
@@ -326,4 +366,5 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
             fresh["agents"]["projects"].append(str(project))
             bc.save(fresh, fpath)
     bc.append_journal({"tool": "project_files", "base": bid, "dir": str(project), "written": written})
-    return {"dir": str(project), "written": written, "skipped": skipped}
+    return {"dir": str(project), "written": written, "skipped": skipped,
+            **({"note": out["note"]} if out.get("note") else {})}

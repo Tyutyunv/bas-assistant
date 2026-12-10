@@ -2272,8 +2272,18 @@ POST_COM_CODE = """Ссылка = Документы[Параметры.Вид].
 Если Объект = Неопределено Тогда
 	ВызватьИсключение "документа не знайдено";
 КонецЕсли;
-Объект.Записать(РежимЗаписиДокумента.Проведение);
-Результат = Строка(Ссылка);"""
+Если Объект.Метаданные().Проведение = Метаданные.СвойстваОбъектов.Проведение.Запретить Тогда
+	Результат = "SKIP|" + Строка(Ссылка) + "|проведення заборонене в метаданих документа";
+ИначеЕсли Объект.ПометкаУдаления Тогда
+	Результат = "SKIP|" + Строка(Ссылка) + "|документ помічений на вилучення";
+Иначе
+	Объект.Записать(РежимЗаписиДокумента.Проведение);
+	Результат = Строка(Ссылка);
+КонецЕсли;"""
+# повідомлення конфігурації, що проведення цього документа вимкнене навмисно, — це не помилка
+POST_DISABLED = re.compile(r"проведени\w*(\s+\w+){0,2}\s+(отключ|запрещ|не\s+предусмотр|не\s+выполня)|"
+                           r"проведення(\s+\w+){0,2}\s+(вимкнен|відключен|заборон|не\s+передбач)|"
+                           r"(не\s+проводится|не\s+проводиться)", re.I)
 
 
 def _post_list(documents: list[str] | None) -> list[tuple[str, str]]:
@@ -2318,10 +2328,14 @@ def _post_com(base: str, db: dict, docs: list[tuple[str, str]]) -> dict:
     for kind, uid in docs:
         r = _exec(base, db, POST_COM_CODE, True, {"Вид": kind, "Ид": uid})
         changed = changed or bool(r.get("data_may_have_changed"))
+        if r["success"] and r["result"].startswith("SKIP|"):
+            _, pres, why = (r["result"].split("|", 2) + ["", ""])[:3]
+            results.append({"doc": f"{kind}|{uid}", "status": "SKIP", "ok": False, "presentation": pres, "error": why})
+            continue
         text = (r["error"] if not r["success"] else "") + (
             (" повідомлення: " + r["messages"].strip().replace("\n", " / ")) if r["messages"].strip() else "")
-        results.append({"doc": f"{kind}|{uid}", "ok": r["success"], "presentation": r["result"] if r["success"] else "",
-                         "error": text.strip()[:1500]})
+        results.append({"doc": f"{kind}|{uid}", "status": "OK" if r["success"] else "ERROR", "ok": r["success"],
+                        "presentation": r["result"] if r["success"] else "", "error": text.strip()[:1500]})
     out = _post_summary(results)
     if changed:
         out["data_may_have_changed"] = True
@@ -2330,25 +2344,54 @@ def _post_com(base: str, db: dict, docs: list[tuple[str, str]]) -> dict:
 
 
 def _post_summary(results: list[dict]) -> dict:
-    errors = [r for r in results if not r["ok"]]
-    out = {"total": len(results), "ok": len(results) - len(errors), "errors_count": len(errors),
-           "errors": errors[:50]}
+    """Помилки окремо від документів, що не проводяться за задумом: інакше справжню проблему не видно."""
+    for r in results:
+        if r.get("status") == "ERROR" and POST_DISABLED.search(r.get("error") or ""):
+            r["status"] = "SKIP"
+    skipped = [r for r in results if r.get("status") == "SKIP"]
+    errors = [r for r in results if not r["ok"] and r.get("status") != "SKIP"]
+    clean = lambda rs: [{k: v for k, v in r.items() if k not in ("ok", "status")} for r in rs]  # noqa: E731
+    out = {"total": len(results), "ok": sum(1 for r in results if r["ok"]), "errors_count": len(errors),
+           "errors": clean(errors[:50])}
     if len(errors) > 50:
         out["errors_more"] = len(errors) - 50
+    if skipped:
+        out["skipped_count"] = len(skipped)
+        out["skipped"] = clean(skipped[:20])
+        out["skipped_note"] = "не проводяться за задумом (заборонено в метаданих, помічені на вилучення або так каже конфігурація): це не помилки"
     with_msgs = [r for r in results if r["ok"] and r.get("error")]
     if with_msgs:
-        out["ok_with_messages"] = with_msgs[:20]
+        out["ok_with_messages"] = clean(with_msgs[:20])
     return out
 
 
-def _post_parse(text: str) -> list[dict]:
+def _platform_messages(text: str) -> dict[int, list[str]]:
+    """Журнал платформи (/Out) → повідомлення по документах між мітками «BAS-DOC N». У звичайному застосунку
+    справжня причина («Не заполнено значение реквизита…») буває лише тут."""
+    out: dict[int, list[str]] = {}
+    cur = 0
+    for ln in text.splitlines():
+        m = re.search(r"BAS-DOC(?:\s+(\d+)|-END)", ln)
+        if m:
+            cur = int(m.group(1)) if m.group(1) else 0
+            continue
+        if cur and ln.strip():
+            out.setdefault(cur, []).append(ln.strip()[:500])
+    return out
+
+
+def _post_parse(text: str, platform: str = "") -> list[dict]:
+    msgs = _platform_messages(platform)
     results = []
     for ln in text.splitlines():
         parts = ln.split("\t")
-        if len(parts) >= 3 and parts[1] in ("OK", "ERROR") and parts[0].isdigit():
-            results.append({"doc": parts[2], "ok": parts[1] == "OK",
-                            "presentation": parts[3] if len(parts) > 3 else "",
-                            "error": (parts[4] if len(parts) > 4 else "")[:1500]})
+        if len(parts) >= 3 and parts[1] in ("OK", "ERROR", "SKIP") and parts[0].isdigit():
+            err = parts[4] if len(parts) > 4 else ""
+            extra = [m for m in msgs.get(int(parts[0]), []) if m not in err]
+            if extra:
+                err = (err + " | повідомлення 1С: " + " / ".join(extra[:10])).strip(" |")
+            results.append({"doc": parts[2], "status": parts[1], "ok": parts[1] == "OK",
+                            "presentation": parts[3] if len(parts) > 3 else "", "error": err[:2000]})
     return results
 
 
@@ -2357,8 +2400,9 @@ def _post_view(job: dict, res: dict) -> dict:
     if job["state"] == "running":
         return res
     text = _read_log(Path(job["log_file"]))
-    results = _post_parse(text)
-    for k in ("log", "log_head", "log_tail", "log_truncated", "files", "files_more"):
+    platform = _read_log(Path(job["log_file"][:-4] + ".platform.log"))
+    results = _post_parse(text, platform)
+    for k in ("log", "log_head", "log_tail", "log_truncated", "files", "files_more", "platform_log"):
         res.pop(k, None)
     res.update(via="client", **_post_summary(results))
     if job["state"] == "done" and len(results) < job.get("post_count", 0):
@@ -2379,7 +2423,9 @@ async def post_test(base: str, documents: list[str] | None = None, query: str = 
     client — у клієнті 1С звичайного застосунку власною обробкою Мосту (запуск як enterprise_run: потрібні run_epf
     і exchange_dir, підтвердження — як для інших обробок). auto: звичайні форми → client (через COM код проведення
     таких конфігурацій часто падає з «Неприпустимий стан об'єкта»), керовані → com.
-    Відповідь: total, ok, errors_count, errors [{doc, presentation, error}], ok_with_messages. Для client, поки
+    Відповідь: total, ok, errors_count, errors [{doc, presentation, error}] — у error і повідомлення 1С цього
+    документа; skipped_count і skipped — документи, що не проводяться за задумом (проведення заборонене в
+    метаданих, помічені на вилучення, або конфігурація так повідомляє): це не помилки; ok_with_messages. Для client, поки
     триває, — job: стан через enterprise_status(job, wait=600), там і підсумок."""
     try:
         if via not in ("auto", "com", "client"):

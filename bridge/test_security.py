@@ -390,11 +390,16 @@ from pathlib import Path
 _, log, xdir, param = sys.argv[1].split("|", 3)
 if param == "hang":
     time.sleep(300)
-if param.startswith("post-test-"):  # ніби BASPostTest: другий документ не проводиться
+if param.startswith("post-test-"):  # ніби BASPostTest: 2-й з помилкою (причина лише в журналі платформи), 3-й SKIP
     docs = [x for x in Path(xdir, param).read_text(encoding="utf-8-sig").splitlines() if x]
-    lines = ["СТАРТ"] + [f"{i}\\t{'ERROR' if i == 2 else 'OK'}\\t{d}\\tДок {i}\\t{'Нема залишку' if i == 2 else ''}"
-                        for i, d in enumerate(docs, 1)] + ["ИТОГ\\t1\\t1"]
+    st = {2: ("ERROR", "Не вдалося провести"), 3: ("SKIP", "проведення заборонене в метаданих документа"),
+          4: ("ERROR", "Проведение документа отключено")}
+    lines = ["СТАРТ"] + [f"{i}\\t{st.get(i, ('OK', ''))[0]}\\t{d}\\tДок {i}\\t{st.get(i, ('OK', ''))[1]}"
+                        for i, d in enumerate(docs, 1)] + ["ИТОГ\\t1\\t2\\t1"]
     Path(log).write_text("\\n".join(lines), encoding="utf-8")
+    Path(log[:-4] + ".platform.log").write_text(
+        "BAS-DOC 1\\nBAS-DOC 2\\nНе заполнено значение реквизита \\"Договор контрагента\\"\\nBAS-DOC 3\\nBAS-DOC-END\\n",
+        encoding="utf-8")
     sys.exit(0)
 if param in ("crashonce", "stuckonce") and not Path(xdir, "seen-" + param).exists():  # лише перший запуск
     Path(xdir, "seen-" + param).write_text("1", encoding="utf-8")
@@ -447,11 +452,12 @@ class EnterpriseRun(unittest.TestCase):
 
     def test_post_test_in_client(self):
         self.base(run_epf="free")
-        ids = ["Документ.Реализация:0a1b2c3d-0000-0000-0000-000000000001",
-               "Реализация:0a1b2c3d-0000-0000-0000-000000000002"]
+        ids = [f"Реализация:0a1b2c3d-0000-0000-0000-00000000000{i}" for i in range(1, 5)]
         r = run(b.post_test("tst", documents=ids, via="client", wait=60))
-        self.assertEqual((r["state"], r["total"], r["ok"], r["errors_count"]), ("done", 2, 1, 1), r)
-        self.assertIn("Нема залишку", r["errors"][0]["error"])
+        self.assertEqual((r["state"], r["total"], r["ok"], r["errors_count"], r["skipped_count"]),
+                         ("done", 4, 1, 1, 2), r)
+        self.assertIn("Договор контрагента", r["errors"][0]["error"])  # причина з журналу платформи — до документа
+        self.assertNotIn("platform_log", r)
         self.assertTrue((self.proj / "epf" / "_bas" / "BASPostTest.epf").exists())
         self.assertNotIn("log", r)
         self.assertIn("error", run(b.post_test("tst", documents=["Реализация:не-uuid"], via="client")))

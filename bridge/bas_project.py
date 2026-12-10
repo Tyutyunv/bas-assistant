@@ -291,16 +291,22 @@ def _git_identity(project: Path) -> str:
         r = subprocess.run(["git", "-C", str(project), "config", key], capture_output=True, text=True,
                            encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, creationflags=0x08000000,
                            timeout=30)
+        if r.returncode not in (0, 1):  # 1 — ключа немає; інше — git не відпрацював, тоді нічого не міняємо
+            raise RuntimeError(f"git config: код {r.returncode}")
         return r.stdout.strip()
 
-    try:
-        missing = [(k, val) for k, val in (("user.name", GIT_NAME), ("user.email", GIT_EMAIL)) if not get(k)]
-        for k, val in missing:
-            subprocess.run(["git", "-C", str(project), "config", "--local", k, val], capture_output=True,
-                           stdin=subprocess.DEVNULL, creationflags=0x08000000, timeout=30, check=True)
-    except Exception:  # noqa: BLE001
-        return ""
-    return f"автор комітів у цьому репозиторії: {', '.join(k for k, _ in missing)}" if missing else ""
+    done: list[str] = []
+    for _attempt in range(2):  # git інколи падає на старті (антивірус тощо): одна повторна спроба
+        try:
+            missing = [(k, val) for k, val in (("user.name", GIT_NAME), ("user.email", GIT_EMAIL)) if not get(k)]
+            for k, val in missing:
+                subprocess.run(["git", "-C", str(project), "config", "--local", k, val], capture_output=True,
+                               stdin=subprocess.DEVNULL, creationflags=0x08000000, timeout=30, check=True)
+                done.append(k)
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    return f"автор комітів у цьому репозиторії: {', '.join(dict.fromkeys(done))}" if done else ""
 
 
 def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Path, out: dict | None = None) -> dict:

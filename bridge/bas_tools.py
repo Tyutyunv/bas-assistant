@@ -110,8 +110,7 @@ def _swap(new: Path, dst: Path) -> None:
 
 
 def _run(cmd: list[str], what: str, timeout: int) -> str:
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       timeout=timeout, creationflags=NO_WINDOW)
+    r = bc.run_quiet(cmd, timeout=timeout)
     out = (r.stderr + r.stdout).strip()
     if r.returncode:
         raise ToolError(f"{what}: {out[-400:] or f'код {r.returncode}'}")

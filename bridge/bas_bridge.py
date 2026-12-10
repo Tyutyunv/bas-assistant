@@ -1070,7 +1070,8 @@ def _open_panel(page: str = "") -> bool:
     pyw = exe.with_name("pythonw.exe")
     args = [str(pyw if pyw.exists() else exe), str(PANEL)] + ([f"--page={page}"] if page else [])
     env = {**os.environ, "BAS_ASSISTANT_CONFIG": str(bc.follow_moved(CONFIG_PATH))}
-    subprocess.Popen(args, env=env, close_fds=True, creationflags=0x00000008 | 0x00000200)  # DETACHED | NEW_GROUP
+    subprocess.Popen(args, env=env, close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, creationflags=0x00000008 | 0x00000200)  # DETACHED | NEW_GROUP
     return True
 
 
@@ -2123,9 +2124,8 @@ def _epf_job(base: str, kind: str, cmd: list[str], logs: Path, extra: dict, done
     def run():
         t0 = time.time()
         try:  # cwd — порожній каталог: скрипт не підхопить чужий .v8-project.json
-            p = subprocess.run(cmd, cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=1800, creationflags=0x08000000, stdin=subprocess.DEVNULL,
-                               env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+            p = bc.run_quiet(cmd, timeout=1800, cwd=work,  # за таймаутом гине й запущений скриптом 1cv8
+                             env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
             out = (p.stdout or "") + (("\n" + p.stderr) if p.stderr.strip() else "")
             job.update(state="done" if p.returncode == 0 else "error", exit_code=p.returncode, log=out[-4000:])
         except subprocess.TimeoutExpired:
@@ -2355,8 +2355,7 @@ def _enterprise_cmd(db: dict, epf: Path, cparam: str, mode: str, out_log: Path) 
 
 def _kill_tree(pid: int) -> None:
     """Завершити лише запущений Мостом процес і його дочірні — інші вікна 1С не чіпаємо."""
-    import subprocess
-    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
+    bc.kill_tree(pid)
 
 
 START_STUCK_MIN = 120  # не раніше: 1С із великою конфігурацією стартує хвилину й більше
@@ -2413,7 +2412,8 @@ def _enterprise_start(base: str, db: dict, logs: Path, run: dict, timeout: int, 
             except OSError:
                 pass
         try:
-            proc = subprocess.Popen(cmd, creationflags=0x08000000)
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=0x08000000)
             job["pid"] = proc.pid
             while True:
                 try:

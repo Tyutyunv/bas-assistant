@@ -190,7 +190,8 @@ def platform_env(cfg: dict, path: Path, v8bin: str) -> dict:
             os.rmdir(link)  # прибирає лише посилання, не вміст
         if not link.exists():
             shim.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(root)], capture_output=True, check=True)
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(root)], capture_output=True, check=True,
+                           stdin=subprocess.DEVNULL, timeout=60)  # stdin — канал MCP: не віддавати дочірнім
     except Exception as e:  # noqa: BLE001
         print(f"BAS Асистент: не вдалося створити посилання на платформу {root}: {e}", file=sys.stderr)
         return {}

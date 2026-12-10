@@ -231,10 +231,8 @@ def _install_cc_skills(project: Path, cc: Path, agent: str, python: str) -> tupl
         p = p.parent
     for attempt in range(2):
         try:
-            r = subprocess.run([python, "-X", "utf8", str(cc / "scripts" / "switch.py"), CC_PLATFORM[agent],
-                                "--project-dir", str(project), "--runtime", "python"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
-                               stdin=subprocess.DEVNULL, creationflags=0x08000000)
+            r = bc.run_quiet([python, "-X", "utf8", str(cc / "scripts" / "switch.py"), CC_PLATFORM[agent],
+                              "--project-dir", str(project), "--runtime", "python"], timeout=180)
         except subprocess.TimeoutExpired:
             # Копіювання займає до пів хвилини; буває, що switch.py після нього не завершується. Тоді рахуємо, що є.
             r = None
@@ -288,9 +286,7 @@ def _git_identity(project: Path) -> str:
         return ""
 
     def get(key: str) -> str:
-        r = subprocess.run(["git", "-C", str(project), "config", key], capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, creationflags=0x08000000,
-                           timeout=30)
+        r = bc.run_quiet(["git", "-C", str(project), "config", key], timeout=30)
         if r.returncode not in (0, 1):  # 1 — ключа немає; інше — git не відпрацював, тоді нічого не міняємо
             raise RuntimeError(f"git config: код {r.returncode}")
         return r.stdout.strip()
@@ -300,8 +296,8 @@ def _git_identity(project: Path) -> str:
         try:
             missing = [(k, val) for k, val in (("user.name", GIT_NAME), ("user.email", GIT_EMAIL)) if not get(k)]
             for k, val in missing:
-                subprocess.run(["git", "-C", str(project), "config", "--local", k, val], capture_output=True,
-                               stdin=subprocess.DEVNULL, creationflags=0x08000000, timeout=30, check=True)
+                if bc.run_quiet(["git", "-C", str(project), "config", "--local", k, val], timeout=30).returncode:
+                    raise RuntimeError("git config --local не спрацював")
                 done.append(k)
             break
         except Exception:  # noqa: BLE001

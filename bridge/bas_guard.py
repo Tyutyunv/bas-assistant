@@ -137,9 +137,9 @@ def explain(bad: list[str]) -> str:
 # ───────────────────────────── локальні правки у вивантаженні ─────────────────────────────
 
 def _git(out: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "-C", str(out), *args],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=180, creationflags=NO_WINDOW)
+    import bas_config as bc  # stdin закритий і вбивство всього дерева за таймаутом: див. bc.run_quiet
+    return bc.run_quiet(["git", "-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "-C", str(out), *args],
+                        timeout=180)
 
 
 def _git_changes(out: Path) -> list[str] | None:

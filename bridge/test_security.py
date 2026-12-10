@@ -309,6 +309,28 @@ class LocalEdits(unittest.TestCase):
         self.assertEqual(g.local_changes_error(self.dir / "new"), "")
 
     @unittest.skipUnless(shutil.which("git"), "немає git")
+    def test_git_does_not_hang_on_mcp_stdin(self):
+        """Як у Мості: stdin процесу — канал MCP, з якого інший потік саме читає. Git for Windows, що успадкував
+        такий stdin, висів до наступного повідомлення агента (2026-12-10)."""
+        self.git("init", "-q")
+        code = ("import sys,threading,time; sys.path.insert(0, sys.argv[1]); import bas_guard as g; "
+                "threading.Thread(target=sys.stdin.read, daemon=True).start(); time.sleep(0.5); t=time.time(); "
+                "g._git(__import__('pathlib').Path(sys.argv[2]), 'rev-parse', '--is-inside-work-tree'); "
+                "print(round(time.time()-t, 1), flush=True)")
+        p = subprocess.Popen([sys.executable, "-c", code, str(Path(__file__).parent), str(self.dir)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        got: list[str] = []
+        reader = threading.Thread(target=lambda: got.append(p.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(60)  # stdin не закриваємо й нічого не пишемо: інакше читання завершиться і баг не видно
+        try:
+            self.assertTrue(got and got[0].strip(), "git завис на успадкованому stdin")
+            self.assertLess(float(got[0]), 30)
+        finally:
+            p.kill()
+            p.wait(10)
+
+    @unittest.skipUnless(shutil.which("git"), "немає git")
     def test_git(self):
         self.git("init", "-q")
         self.assertIn("Модуль.bsl", g.local_changes_error(self.src))  # ще не закомічено

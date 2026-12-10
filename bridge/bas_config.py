@@ -24,8 +24,43 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+import subprocess
 
-APP_DIR = Path(os.environ.get("BAS_ASSISTANT_HOME") or Path(os.environ.get("APPDATA", str(Path.home()))) / "BAS-Assistant")
+NO_WINDOW = 0x08000000
+
+
+def kill_tree(pid: int) -> None:
+    """Процес разом із дочірніми: обгортки на кшталт Git\\cmd\\git.exe запускають справжню програму окремим
+    процесом, і вбивство лише обгортки лишає її жити (а з нею — відкриті stdout/stderr)."""
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, stdin=subprocess.DEVNULL,
+                       creationflags=NO_WINDOW, timeout=30)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def run_quiet(cmd: list[str], timeout: float, **kw) -> subprocess.CompletedProcess:
+    """subprocess.run для Мосту: stdin завжди закритий (інакше дочірній процес успадковує канал MCP, з якого
+    Міст читає запити, і Git for Windows висне на ньому до наступного повідомлення), без вікна, за таймаутом
+    вбивається все дерево процесів. Текстовий вивід — UTF-8."""
+    kw.setdefault("creationflags", NO_WINDOW)
+    text = kw.pop("text", True)
+    enc = kw.pop("encoding", "utf-8") if text else None
+    err = kw.pop("errors", "replace") if text else None
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=text, encoding=enc, errors=err, **kw) as p:
+        try:
+            out, errs = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_tree(p.pid)
+            try:
+                p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:  # нащадок усе ще тримає канали — не чекаємо його
+                pass
+            raise subprocess.TimeoutExpired(cmd, timeout) from None
+        return subprocess.CompletedProcess(cmd, p.returncode, out, errs)
+
+APP_DIR =Path(os.environ.get("BAS_ASSISTANT_HOME") or Path(os.environ.get("APPDATA", str(Path.home()))) / "BAS-Assistant")
 LOCATION_FILE = APP_DIR / "location.json"  # {"config": "<шлях до config.json>"} — де шукати налаштування за замовчуванням
 # Сторонні інструменти розробника (cc-1c-skills, BSL Language Server) — окремо від програми й даних
 VENDOR_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "BAS-Assistant" / "vendor"

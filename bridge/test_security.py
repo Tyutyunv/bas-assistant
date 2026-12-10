@@ -390,6 +390,12 @@ from pathlib import Path
 _, log, xdir, param = sys.argv[1].split("|", 3)
 if param == "hang":
     time.sleep(300)
+if param.startswith("post-test-"):  # ніби BASPostTest: другий документ не проводиться
+    docs = [x for x in Path(xdir, param).read_text(encoding="utf-8-sig").splitlines() if x]
+    lines = ["СТАРТ"] + [f"{i}\\t{'ERROR' if i == 2 else 'OK'}\\t{d}\\tДок {i}\\t{'Нема залишку' if i == 2 else ''}"
+                        for i, d in enumerate(docs, 1)] + ["ИТОГ\\t1\\t1"]
+    Path(log).write_text("\\n".join(lines), encoding="utf-8")
+    sys.exit(0)
 if param in ("crashonce", "stuckonce") and not Path(xdir, "seen-" + param).exists():  # лише перший запуск
     Path(xdir, "seen-" + param).write_text("1", encoding="utf-8")
     if param == "crashonce":
@@ -438,6 +444,23 @@ class EnterpriseRun(unittest.TestCase):
         self.assertTrue(r.get("needs_approval"), r)
         bc.resolve_request(r["request"], True)
         return self.call(param, wait=60, **kw)
+
+    def test_post_test_in_client(self):
+        self.base(run_epf="free")
+        ids = ["Документ.Реализация:0a1b2c3d-0000-0000-0000-000000000001",
+               "Реализация:0a1b2c3d-0000-0000-0000-000000000002"]
+        r = run(b.post_test("tst", documents=ids, via="client", wait=60))
+        self.assertEqual((r["state"], r["total"], r["ok"], r["errors_count"]), ("done", 2, 1, 1), r)
+        self.assertIn("Нема залишку", r["errors"][0]["error"])
+        self.assertTrue((self.proj / "epf" / "_bas" / "BASPostTest.epf").exists())
+        self.assertNotIn("log", r)
+        self.assertIn("error", run(b.post_test("tst", documents=["Реализация:не-uuid"], via="client")))
+        self.assertIn("error", run(b.post_test("tst", via="client")))
+
+    def test_post_test_com_needs_data_access(self):
+        self.base(run_epf="free")  # access за замовчуванням read
+        r = run(b.post_test("tst", documents=["Реализация:0a1b2c3d-0000-0000-0000-000000000001"], via="com"))
+        self.assertIn("data", r.get("error", ""), r)
 
     def test_crash_on_start_is_retried_once(self):
         self.base(run_epf="free")

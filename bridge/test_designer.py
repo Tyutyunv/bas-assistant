@@ -58,6 +58,17 @@ class Helpers(unittest.TestCase):
         self.assertEqual(b._check_timeout(logs, "k", 120)[0], 120)
         self.assertEqual(b._typical(logs, "k")["lines"], 92)
 
+    def test_post_test_list_and_log(self):
+        uid = "0A1B2C3D-0000-0000-0000-000000000001"
+        self.assertEqual(b._post_list([f"Документ.Реализация:{uid}", f"Реализация|{uid}"]),
+                         [("Реализация", uid.lower())])  # дублікати прибрано, регістр UUID однаковий
+        with self.assertRaises(b.BridgeError):
+            b._post_list(["Реализация 123"])
+        rows = b._post_parse("СТАРТ\n1\tOK\tР|1\tДок 1\t\n2\tERROR\tР|2\tДок 2\tНема залишку\nИТОГ\t1\t1")
+        s = b._post_summary(rows)
+        self.assertEqual((s["total"], s["ok"], s["errors_count"]), (2, 1, 1))
+        self.assertEqual(s["errors"][0]["error"], "Нема залишку")
+
     def test_query_hints(self):
         h = " ".join(b._query_hints("ВЫБРАТЬ Т.Ссылка КАК В, Т.Код КАК К ИЗ Справочник.Х КАК Т", "Синтаксична помилка"))
         self.assertIn("В, К", h)

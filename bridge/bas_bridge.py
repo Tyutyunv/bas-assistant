@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -2255,7 +2256,188 @@ async def enterprise_status(job: str = "", wait: int = 60) -> dict:
     j = _jobs.get(job)
     if not j or j["kind"] != "enterprise":
         return {"error": f"запуску '{job}' немає (Міст міг перезапуститися)"}
-    return await _designer_wait(j, wait)
+    res = await _designer_wait(j, wait)
+    return _post_view(j, res) if j.get("post_test") else res
+
+
+# ───────────────────────────── пробне проведення документів ─────────────────────────────
+
+POST_EPF = Path(__file__).parent / "epf" / "build" / "BASPostTest.epf"
+POST_EPF_REL = "_bas/BASPostTest.epf"  # копія в <project_dir>\epf: запуск іде тим самим шляхом, що й enterprise_run
+POST_LIMIT, POST_COM_LIMIT = 500, 100
+DOC_ID = re.compile(r"^(?:(?:Документ|Document)\.)?([A-Za-zА-Яа-яЁёІіЇїЄєҐґ_][\wЁёІіЇїЄєҐґ]*)\s*[:|]\s*"
+                    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
+POST_COM_CODE = """Ссылка = Документы[Параметры.Вид].ПолучитьСсылку(Новый УникальныйИдентификатор(Параметры.Ид));
+Объект = Ссылка.ПолучитьОбъект();
+Если Объект = Неопределено Тогда
+	ВызватьИсключение "документа не знайдено";
+КонецЕсли;
+Объект.Записать(РежимЗаписиДокумента.Проведение);
+Результат = Строка(Ссылка);"""
+
+
+def _post_list(documents: list[str] | None) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    bad = []
+    for d in documents or []:
+        m = DOC_ID.match(str(d).strip())
+        if m:
+            out.append((m.group(1), m.group(2).lower()))
+        elif str(d).strip():
+            bad.append(str(d))
+    if bad:
+        raise BridgeError(f"documents: формат «Документ.Имя:УникальныйИдентификатор», а не {bad[:5]}. "
+                          "Або передайте query, що вибирає посилання на документи")
+    return list(dict.fromkeys(out))
+
+
+def _post_refs(base: str, db: dict, query: str, params: dict, limit: int) -> list[tuple[str, str]]:
+    """Посилання з першого поля запиту → (вид документа, УникальныйИдентификатор)."""
+    c = _ctx(base, db)
+    q = c.NewObject("Запрос", query)
+    for k, v in (params or {}).items():
+        q.УстановитьПараметр(k, _param(c, v))
+    sel = q.Выполнить().Выбрать()
+    out, docs = [], c.Метаданные.Документы
+    while sel.Следующий() and len(out) < limit + 1:
+        ref = sel.Получить(0)
+        try:
+            md = ref.Метаданные()
+            ok = docs.Содержит(md)
+        except Exception:  # noqa: BLE001
+            ok = False
+        if not ok:
+            raise BridgeError("перше поле запиту має бути посиланням на документ (напр. ВЫБРАТЬ Д.Ссылка ИЗ Документ.Х КАК Д)")
+        out.append((md.Имя, c.String(ref.УникальныйИдентификатор()).lower()))
+    return out
+
+
+def _post_com(base: str, db: dict, docs: list[tuple[str, str]]) -> dict:
+    """Кожен документ — окремий пробний запуск обробки-виконавця: транзакцію Міст завжди відкочує."""
+    results, changed = [], False
+    for kind, uid in docs:
+        r = _exec(base, db, POST_COM_CODE, True, {"Вид": kind, "Ид": uid})
+        changed = changed or bool(r.get("data_may_have_changed"))
+        text = (r["error"] if not r["success"] else "") + (
+            (" повідомлення: " + r["messages"].strip().replace("\n", " / ")) if r["messages"].strip() else "")
+        results.append({"doc": f"{kind}|{uid}", "ok": r["success"], "presentation": r["result"] if r["success"] else "",
+                         "error": text.strip()[:1500]})
+    out = _post_summary(results)
+    if changed:
+        out["data_may_have_changed"] = True
+        out["warning"] = "Код проведення завершив транзакцію зсередини: дані могли змінитися. Негайно повідомте користувача."
+    return out
+
+
+def _post_summary(results: list[dict]) -> dict:
+    errors = [r for r in results if not r["ok"]]
+    out = {"total": len(results), "ok": len(results) - len(errors), "errors_count": len(errors),
+           "errors": errors[:50]}
+    if len(errors) > 50:
+        out["errors_more"] = len(errors) - 50
+    with_msgs = [r for r in results if r["ok"] and r.get("error")]
+    if with_msgs:
+        out["ok_with_messages"] = with_msgs[:20]
+    return out
+
+
+def _post_parse(text: str) -> list[dict]:
+    results = []
+    for ln in text.splitlines():
+        parts = ln.split("\t")
+        if len(parts) >= 3 and parts[1] in ("OK", "ERROR") and parts[0].isdigit():
+            results.append({"doc": parts[2], "ok": parts[1] == "OK",
+                            "presentation": parts[3] if len(parts) > 3 else "",
+                            "error": (parts[4] if len(parts) > 4 else "")[:1500]})
+    return results
+
+
+def _post_view(job: dict, res: dict) -> dict:
+    """Запуск у клієнті: замість сирого логу — підсумок по документах."""
+    if job["state"] == "running":
+        return res
+    text = _read_log(Path(job["log_file"]))
+    results = _post_parse(text)
+    for k in ("log", "log_head", "log_tail", "log_truncated", "files", "files_more"):
+        res.pop(k, None)
+    res.update(via="client", **_post_summary(results))
+    if job["state"] == "done" and len(results) < job.get("post_count", 0):
+        res["warning"] = (f"оброблено {len(results)} з {job['post_count']} документів: обробка зупинилася раніше. "
+                          f"Останні рядки логу: {text.strip().splitlines()[-3:]}")
+    res["rolled_back"] = "кожен документ проведено в окремій транзакції, яку обробка відмінила: дані не змінено"
+    return res
+
+
+@mcp.tool()
+async def post_test(base: str, documents: list[str] | None = None, query: str = "", params: dict | None = None,
+                    via: str = "auto", timeout: int = 1800, start_timeout: int = 0, wait: int = 300) -> dict:
+    """ПРОБНЕ проведення документів на копії: кожен документ проводиться в окремій транзакції, яку завжди
+    відкочують, і повертаються помилки проведення й повідомлення. Дані не змінюються.
+    documents: ["Документ.РеализацияТоваровУслуг:<УникальныйИдентификатор>", …] або query — запит, перше поле
+    якого посилання на документи (з params). Не більше 500 (через COM — 100).
+    via: auto | com | client. com — через COM (обробка-виконавець, як preview_code; потрібен access = "data").
+    client — у клієнті 1С звичайного застосунку власною обробкою Мосту (запуск як enterprise_run: потрібні run_epf
+    і exchange_dir, підтвердження — як для інших обробок). auto: звичайні форми → client (через COM код проведення
+    таких конфігурацій часто падає з «Неприпустимий стан об'єкта»), керовані → com.
+    Відповідь: total, ok, errors_count, errors [{doc, presentation, error}], ok_with_messages. Для client, поки
+    триває, — job: стан через enterprise_status(job, wait=600), там і підсумок."""
+    try:
+        if via not in ("auto", "com", "client"):
+            raise BridgeError("via: auto | com | client")
+        if bool(documents) == bool(query.strip()):
+            raise BridgeError("вкажіть або documents, або query")
+        v, db, logs = _designer_ctx(base, "none")
+        if query.strip():
+            params = check_params(params)
+            docs = await _run(_post_refs, base, db, query, params, POST_LIMIT)
+        else:
+            docs = _post_list(documents)
+        if not docs:
+            return {"total": 0, "ok": 0, "errors_count": 0, "errors": [], "note": "документів немає"}
+        if len(docs) > POST_LIMIT:
+            raise BridgeError(f"забагато документів (понад {POST_LIMIT}): розбийте на частини")
+        if via == "auto":
+            via = "client" if await _run(_forms_kind, base, db, v) == "звичайні" else "com"
+        if via == "com":
+            _, db = allowed_base(base, "data")
+            if len(docs) > POST_COM_LIMIT:
+                raise BridgeError(f"через COM не більше {POST_COM_LIMIT} документів за виклик: розбийте на частини "
+                                  "або via=\"client\"")
+            res = await _run(_post_com, base, db, docs)
+            res["via"] = "com"
+            res["rolled_back"] = "кожен документ — окремий пробний запуск, транзакцію Міст відкотив: дані не змінено"
+            audit({"tool": "post_test", "base": base, "via": "com", "total": res["total"], "errors": res["errors_count"]})
+            return res
+        # у клієнті: власна обробка Мосту, скопійована в <project_dir>\epf\_bas (звідти й лише звідти бере enterprise_run)
+        if not POST_EPF.exists():
+            raise BridgeError(f"немає {POST_EPF}. Зберіть bridge/epf/src/BASPostTest.xml")
+        if not v.get("project_dir"):
+            raise BridgeError("не задано робочу папку проєкту бази (Пульт → база → Розробка)")
+        if not db.get("exchange_dir"):
+            raise BridgeError(f"для бази '{base}' не задано каталог обміну (exchange_dir): його задає людина в Пульті")
+        dst = Path(v["project_dir"]) / "epf" / POST_EPF_REL
+        if not dst.exists() or dst.read_bytes() != POST_EPF.read_bytes():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(POST_EPF, dst)
+        import hashlib  # імʼя за вмістом: повторний виклик після дозволу в Пульті — той самий параметр запуску
+        listing = "\n".join(f"{k}|{u}" for k, u in docs)
+        name = f"post-test-{hashlib.sha1(listing.encode('utf-8')).hexdigest()[:12]}.txt"
+        xdir = Path(db["exchange_dir"])
+        xdir.mkdir(parents=True, exist_ok=True)
+        (xdir / name).write_text(listing, encoding="utf-8-sig")
+        res = await enterprise_run(base, POST_EPF_REL, name, mode="ordinary", timeout=timeout,
+                                   start_timeout=start_timeout, wait=wait)
+        j = _jobs.get(res.get("job", ""))
+        if not j:
+            return res  # потрібне підтвердження в Пульті або помилка — як у enterprise_run
+        j.update(post_test=True, post_count=len(docs))
+        audit({"tool": "post_test", "base": base, "via": "client", "job": j["job"], "total": len(docs)})
+        out = _post_view(j, res)
+        if out["state"] == "running":
+            out["hint"] = f"Проведення ще триває: enterprise_status(\"{j['job']}\", wait=600) поверне підсумок."
+        return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
 
 
 # ───────────────────────────── тест-ранер YaXUnit ─────────────────────────────

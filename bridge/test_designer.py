@@ -17,6 +17,54 @@ def run(coro):
 
 
 class Helpers(unittest.TestCase):
+    def test_file_to_object_name(self):
+        self.assertEqual(b._file_object("Reports/Х/Forms/Ф/Ext/Form.xml"), "Report.Х.Form.Ф")
+        self.assertEqual(b._file_object("CommonModules/М/Ext/Module.bsl"), "CommonModule.М")
+        self.assertEqual(b._file_object("Documents/Д/Templates/Т.xml"), "Document.Д.Template.Т")
+        self.assertEqual(b._file_object("Configuration.xml"), "Configuration")
+        self.assertEqual(b._file_object("Невідоме/Х.xml"), "")
+        self.assertEqual(b._verify_files(["Reports/Х/Forms/Ф/Ext/Form.xml"]),
+                         ["Reports/Х/Forms/Ф/Ext/Form.xml", "Reports/Х/Forms/Ф/Ext/Form/Module.bsl"])
+
+    def test_dump_children_from_config_dump_info(self):
+        info = TMP / "ConfigDumpInfo.xml"
+        info.write_text('<Metadata name="Report.Х" id="1"/><Metadata name="Report.Х.Form.Ф" id="2"/>'
+                        '<Metadata name="Report.Х.Template.Т" id="3"/><Metadata name="Report.Х.Attribute.А" id="4"/>'
+                        '<Metadata name="Report.Y.Form.Ф" id="5"/>', encoding="utf-8")
+        self.assertEqual(b._dump_children_info(info, ["Report.Х"]), ["Report.Х.Form.Ф", "Report.Х.Template.Т"])
+
+    def test_epf_prepare_fixes_copy_only(self):
+        src = TMP / f"epf-{time.time_ns()}"
+        (src / "Звіт" / "Forms").mkdir(parents=True)
+        root = src / "Звіт.xml"
+        root.write_text("<ExternalReport><Properties><Name>Звіт</Name>\n<VariantsStorage>SettingsStorage.Х"
+                        "</VariantsStorage></Properties></ExternalReport>", encoding="utf-8-sig")
+        (src / "Звіт" / "Forms" / "Ф.xml").write_text("<v8:Type>cfg:ReportObject.Звіт</v8:Type>", encoding="utf-8")
+        built, fixes = b._epf_prepare(root, src / "work")
+        self.assertEqual(len(fixes), 2, fixes)
+        self.assertIn("VariantsStorage/>", built.read_text(encoding="utf-8-sig"))
+        self.assertIn("ExternalReportObject.Звіт", (src / "work" / "Звіт" / "Forms" / "Ф.xml").read_text(encoding="utf-8"))
+        self.assertIn("SettingsStorage.Х", root.read_text(encoding="utf-8-sig"))  # вихідний файл не чіпали
+        clean = src / "Чистий.xml"
+        clean.write_text("<ExternalDataProcessor><Name>Чистий</Name></ExternalDataProcessor>", encoding="utf-8")
+        self.assertEqual(b._epf_prepare(clean, src / "work2"), (clean, []))
+
+    def test_write_ops_detection(self):
+        self.assertTrue(b.WRITE_OPS.search("Об = Д.ПолучитьОбъект(); Об.Записать();"))
+        self.assertTrue(b.WRITE_OPS.search("Об.Write(DocumentWriteMode.Posting)"))
+        self.assertIsNone(b.WRITE_OPS.search("Результат = Справочники.Х.НайтиПоКоду(\"1\").Наименование;"))
+
+    def test_resolve_base_by_name_and_path(self):
+        cfg = {"bases": {"business-automation-software-f": {"name": "Бухгалтерія (копія)", "copy": True}}}
+        reg = {"business-automation-software-f": {"path": "D:\\Бази\\Бух"}}
+        with mock.patch.object(b, "load_config", lambda: cfg), mock.patch.object(b, "registry_bases", lambda c: reg):
+            for name in ("Бухгалтерія", "бухгалтерія (копія)", "D:/Бази/Бух/", "business-automation-software-f"):
+                self.assertEqual(b.resolve_base(name), "business-automation-software-f", name)
+            self.assertEqual(b.resolve_base("Невідома"), "Невідома")
+            with self.assertRaises(b.BridgeError) as e:
+                b.allowed_base("Невідома")
+            self.assertIn("business-automation-software-f (Бухгалтерія (копія))", str(e.exception))
+
     def test_form_module_is_replaced_by_form_xml(self):
         src = TMP / "cf"
         (src / "DataProcessors/X/Forms/Ф/Ext/Form").mkdir(parents=True, exist_ok=True)
@@ -112,12 +160,17 @@ class Jobs(unittest.TestCase):
         self.logs = TMP / f"logs-{time.time_ns()}"
         self.logs.mkdir()
         self.plan = {}  # перший аргумент 1С → [(код, журнал, секунд)]; останній запис повторюється
+        self.base_files = {}
 
     def fake_cmd(self, db, ops, log):
         queue = self.plan[ops[0]]  # за аргументом, не за порядком: середовище тестів інколи саме падає на старті
         code, text, sleep = queue.pop(0) if len(queue) > 1 else queue[0]
+        dump = ""
+        if ops[0] == "/DumpConfigToFiles":  # ніби вивантаження з бази: файли з self.base_files
+            dump = "".join(f"p=pathlib.Path({ops[1]!r})/{k!r}; p.parent.mkdir(parents=True, exist_ok=True); "
+                           f"p.write_text({v!r}, encoding='utf-8-sig'); " for k, v in self.base_files.items())
         script = (f"import time,sys,pathlib; pathlib.Path({str(log)!r}).write_text({text!r}, encoding='utf-8'); "
-                  f"time.sleep({sleep}); sys.exit({code})")
+                  f"{dump}time.sleep({sleep}); sys.exit({code})")
         return [b.sys.executable, "-c", script]
 
     def start(self, kind, ops, **kw):
@@ -134,6 +187,31 @@ class Jobs(unittest.TestCase):
         self.assertEqual(r["load_summary"]["нових"], 1)
         self.assertNotIn("log", r)
         self.assertEqual(r["check"]["result"], "помилок не виявлено")
+
+    def test_partial_load_is_verified_against_base(self):
+        src = TMP / f"src-{time.time_ns()}"
+        form = "Reports/Х/Forms/Ф/Ext/Form.xml"
+        for rel, text in ((form, "<Form>\n  <A/>\n</Form>"), ("Reports/Х/Forms/Ф/Ext/Form/Module.bsl", "Новий код\n"),
+                          ("CommonModules/М/Ext/Module.bsl", "А = 1;\n")):
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(text, encoding="utf-8")
+        # у базі: форма та сама (інакше відформатована), модуль форми старий, загального модуля немає
+        self.base_files = {form: "<Form><A/></Form>", "Reports/Х/Forms/Ф/Ext/Form/Module.bsl": "Старий код"}
+        self.plan = {"/Load": [(0, "", 0)], "/DumpConfigToFiles": [(0, "", 0)]}
+        files = [form, "CommonModules/М/Ext/Module.bsl"]
+        r = self.start("load", ["/Load"], steps=[("load", ["/Load"])])  # без звірки — пояснення, що її не було
+        self.assertIn("звірки", r["load_note"])
+        with mock.patch.object(b, "_designer_cmd", self.fake_cmd), mock.patch.object(b.time, "sleep", lambda s: None):
+            job = b._designer_start("t", "load", {"password": "pw"}, ["/Load"], self.logs,
+                                    {"files": files, "_verify": {"files": files, "src": str(src), "ext": ""}},
+                                    steps=[("load", ["/Load"])])
+            r = run(b._designer_wait(job, 60))
+        v = r["verify"]
+        self.assertEqual((v["checked"], v["same"]), (3, 1), v)
+        self.assertIn("Старий код", v["differs"][0])
+        self.assertEqual(v["missing_in_base"], ["CommonModules/М/Ext/Module.bsl"])
+        self.assertIn("hint", r)
+        self.assertNotIn("_verify", r)
 
     def test_access_violation_is_retried_once(self):
         self.plan = {"/Dump": [(-1073741819, "", 0), (0, "ok", 0)]}  # 0xC0000005

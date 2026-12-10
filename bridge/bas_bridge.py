@@ -49,10 +49,49 @@ async def _strict_call_tool(name: str, arguments: dict[str, Any], *a, **kw) -> A
         if extra:
             from mcp.server.fastmcp.exceptions import ToolError
             raise ToolError(f"{name}: невідомі параметри {', '.join(extra)}. Параметри інструмента: {', '.join(known)}")
+        if isinstance((arguments or {}).get("base"), str) and arguments["base"] and name not in NEW_BASE_TOOLS:
+            arguments = {**arguments, "base": resolve_base(arguments["base"])}
     return await _call_tool(name, arguments, *a, **kw)
 
 
 mcp._tool_manager.call_tool = _strict_call_tool
+NEW_BASE_TOOLS = {"settings_add_base"}  # тут base — новий ідентифікатор, його не підміняємо
+
+
+def _norm_path(p: str) -> str:
+    return str(p).strip().strip('"').replace("/", "\\").rstrip("\\").lower()
+
+
+def resolve_base(base: str) -> str:
+    """Агент і люди називають базу по-різному: ідентифікатор, назва («Бухгалтерія (копія)»), шлях до файлової бази
+    чи «сервер/база». Повертаємо ідентифікатор із конфігу; якщо збігу немає — як є (далі буде зрозуміла відмова
+    зі списком баз). Неоднозначна назва не вгадується."""
+    try:
+        cfg = load_config()
+    except Exception:  # noqa: BLE001
+        return base
+    bases = cfg.get("bases", {})
+    if base in bases:
+        return base
+    try:
+        reg = registry_bases(cfg)
+    except Exception:  # noqa: BLE001
+        reg = {}
+    want, wpath = base.strip().lower(), _norm_path(base)
+    hits = []
+    for key, prof in bases.items():
+        r = reg.get(key, {})
+        names = {key.lower()}
+        for n in (prof.get("name"), r.get("name")):
+            if n:
+                n = str(n).strip().lower()
+                names |= {n, re.sub(r"\s*\(.*\)\s*$", "", n)}
+        paths = {_norm_path(x) for x in (r.get("path", ""), prof.get("path", "")) if x}
+        if r.get("server") and r.get("ref"):
+            paths.add(_norm_path(f"{r['server']}\\{r['ref']}"))
+        if want in names or wpath in paths:
+            hits.append(key)
+    return hits[0] if len(set(hits)) == 1 else base
 
 
 # ───────────────────────────── конфіг і реєстр баз ─────────────────────────────
@@ -85,7 +124,16 @@ ACCESS_LEVELS = ("read", "data")  # read — лише читання; data — �
 def allowed_base(base: str, need: str = "read") -> tuple[dict, dict]:
     cfg = load_config()
     prof = cfg.get("bases", {}).get(base)
-    if not prof or prof.get("copy") is not True:
+    if not prof:
+        try:
+            reg_all = registry_bases(cfg)
+        except Exception:  # noqa: BLE001
+            reg_all = {}
+        known = ", ".join(f"{k} ({p.get('name') or reg_all.get(k, {}).get('name', '')})"
+                          for k, p in cfg.get("bases", {}).items() if p.get("copy") is True)
+        raise BridgeError(f"бази '{base}' немає в налаштуваннях BAS Асистента. Доступні: {known or 'жодної'}. "
+                          "Можна вказати ідентифікатор, назву або шлях до бази")
+    if prof.get("copy") is not True:
         raise BridgeError(f"база '{base}' не позначена в конфігу як копія, доступ заборонено")
     access = prof.get("access", "read")
     if access not in ACCESS_LEVELS:
@@ -776,6 +824,12 @@ async def run_query(base: str, text: str, params: dict | None = None, limit: int
         return res
 
 
+# виклики, після яких дані можуть змінитися; без них код лише читає, і apply_code не потрібен
+WRITE_OPS = re.compile(r"\.\s*(Записать|Удалить|УстановитьПометкуУдаления|ОтменитьПроведение|Провести|Заблокировать"
+                       r"|Write|Delete|SetDeletionMark|UndoPosting|Lock)\s*\(|\bУстановить\s*\(|\.Set\s*\(|"
+                       r"ОбменДанными|DataExchange|\bВыполнитьОбмен|Константы\.\w+\.Установить", re.I)
+
+
 @mcp.tool()
 async def preview_code(base: str, code: str, params: dict | None = None, safe_mode: bool = True) -> dict:
     """ПРОБНИЙ запуск коду 1С, що змінює дані (лише для баз з access = "data").
@@ -811,6 +865,7 @@ async def preview_code(base: str, code: str, params: dict | None = None, safe_mo
         params = check_params(params)
         res = await _run(_exec, base, db, code, True, params, safe_mode)
         cid = ""
+        read_only = res["success"] and not WRITE_OPS.search(code) and not res.get("data_may_have_changed")
         if res["success"]:
             now = time.time()
             for k in [k for k, v in _pending.items() if now > v["expires"]]:
@@ -827,6 +882,11 @@ async def preview_code(base: str, code: str, params: dict | None = None, safe_mo
                            if res["confirm"] == "none" else
                            "Коротко поясніть користувачу зміну й викличте apply_code(base, change_id): "
                            "Міст покаже код у Пульті й дочекається рішення людини.")
+            if read_only:
+                res["read_only"] = True
+                res["next"] = ("Схоже, код лише читає дані (немає Записать / Удалить / Провести тощо): результат уже "
+                               "тут, apply_code НЕ викликайте. Лише якщо код мав змінити дані через процедури "
+                               "конфігурації — apply_code(base, change_id).")
         audit({"tool": "preview_code", "base": base, "change_id": cid, "code": _shown_code(code, params)[:20000],
                "safe_mode": safe_mode, "success": res["success"],
                "error": res["error"], "warning": res.get("warning", "")})
@@ -1313,6 +1373,44 @@ def _summarize_check(job: dict, text: str, ok: bool, baseline: str, bfile: Path,
                          "або платформа впала. Повторіть перевірку")
 
 
+LOCK_RX = re.compile(r"монопольн|заблокирован|заблоковано|блокировк|блокуванн|already locked|exclusive mode|"
+                     r"lock(ed)? (the )?(infobase|database)", re.I)
+
+
+def _holders(db: dict) -> list[dict]:
+    """Процеси 1С на цьому компʼютері, відкриті з цією базою (за командним рядком): хто її тримає."""
+    try:
+        import win32com.client  # type: ignore
+        wmi = win32com.client.GetObject("winmgmts:")
+        procs = wmi.ExecQuery("SELECT ProcessId, Name, CommandLine, CreationDate FROM Win32_Process "
+                              "WHERE Name LIKE '1cv8%'")
+    except Exception:  # noqa: BLE001
+        return []
+    keys = [_norm_path(x) for x in (db.get("path"), db.get("ref")) if x]
+    out = []
+    for p in procs:
+        cmd = str(p.CommandLine or "")
+        low = _norm_path(cmd)
+        if keys and not any(k and k in low for k in keys):
+            continue
+        out.append({"pid": int(p.ProcessId), "program": str(p.Name),
+                    "mode": "Конфігуратор" if re.search(r"\bDESIGNER\b|\bCONFIG\b", cmd, re.I) else "клієнт 1С",
+                    "started": str(p.CreationDate or "")[:14],
+                    "by_bridge": any(j.get("_pid") == int(p.ProcessId) for j in _jobs.values())})
+    return out[:20]
+
+
+def _lock_hint(job: dict, db: dict, text: str) -> None:
+    if not LOCK_RX.search(text or ""):
+        return
+    held = _holders(db)
+    job["holders"] = held
+    who = ", ".join(f"{h['mode']} (PID {h['pid']})" for h in held) or "процесів 1С з цією базою на цьому компʼютері " \
+          "не знайдено: її тримає інший компʼютер, сеанс на сервері або фонове завдання"
+    job["hint"] = (f"База зайнята: {who}. Попросіть користувача закрити ці вікна 1С (зберігши роботу) і повторіть "
+                   "виклик. Міст чужі процеси не закриває.")
+
+
 def _ensure_idle(base: str) -> None:
     """Конфігуратор і запуск обробки в одній базі — по одному: інакше блокування або зіпсований результат."""
     busy = next((j for j in _jobs.values() if j["base"] == base and j["state"] == "running"
@@ -1331,7 +1429,7 @@ CHECK_TIMEOUT_DEFAULT = 1800  # перевірка, для якої ще нем�
 CHECK_TIMEOUT_MIN = 600
 STAGE_TEXT = {"load": "завантаження XML", "update_db": "оновлення БД", "load_update_db": "завантаження й оновлення БД",
               "check": "синтакс-контроль", "dump": "вивантаження", "extensions": "список розширень",
-              "dump_epf": "розбирання обробки", "done": "завершено"}
+              "dump_epf": "розбирання обробки", "verify": "звірка завантаженого з файлами", "done": "завершено"}
 LOAD_NEW = re.compile(r"^\s*(Нов\w*\s+об\S*|New object)", re.I)
 LOAD_CHANGED = re.compile(r"^\s*(Об\S*\s+(змінено|изменен\w*)|Object (was )?(changed|modified))", re.I)
 LOAD_REG = re.compile(r"^\s*(Реєстрац\w*\s+змінено|Регистрац\w*\s+изменен\w*|Registration (was )?changed)", re.I)
@@ -1371,6 +1469,89 @@ def _check_timeout(logs: Path, key: str, override: int) -> tuple[int, str]:
     if t:
         return max(CHECK_TIMEOUT_MIN, round(3 * t)), f"3× від типового {round(t)} с, мінімум {CHECK_TIMEOUT_MIN} с"
     return CHECK_TIMEOUT_DEFAULT, "типового часу для цієї перевірки ще немає"
+
+
+MD_FOLDERS = {
+    "Catalogs": "Catalog", "Documents": "Document", "Reports": "Report", "DataProcessors": "DataProcessor",
+    "CommonModules": "CommonModule", "CommonForms": "CommonForm", "CommonTemplates": "CommonTemplate",
+    "CommonCommands": "CommonCommand", "CommonPictures": "CommonPicture", "Enums": "Enum", "Constants": "Constant",
+    "InformationRegisters": "InformationRegister", "AccumulationRegisters": "AccumulationRegister",
+    "AccountingRegisters": "AccountingRegister", "CalculationRegisters": "CalculationRegister",
+    "ChartsOfAccounts": "ChartOfAccounts", "ChartsOfCharacteristicTypes": "ChartOfCharacteristicTypes",
+    "ChartsOfCalculationTypes": "ChartOfCalculationTypes", "ExchangePlans": "ExchangePlan",
+    "BusinessProcesses": "BusinessProcess", "Tasks": "Task", "DocumentJournals": "DocumentJournal",
+    "Roles": "Role", "Subsystems": "Subsystem", "EventSubscriptions": "EventSubscription",
+    "ScheduledJobs": "ScheduledJob", "HTTPServices": "HTTPService", "WebServices": "WebService",
+    "XDTOPackages": "XDTOPackage", "SettingsStorages": "SettingsStorage", "FilterCriteria": "FilterCriterion",
+    "DefinedTypes": "DefinedType", "FunctionalOptions": "FunctionalOption", "SessionParameters": "SessionParameter",
+    "CommonAttributes": "CommonAttribute", "StyleItems": "StyleItem", "Languages": "Language",
+}
+MD_CHILD = {"Forms": "Form", "Templates": "Template", "Commands": "Command"}
+
+
+def _file_object(rel: str) -> str:
+    """Шлях у вивантаженні → імʼя обʼєкта для -listFile: Reports/Х/Forms/Ф/Ext/Form.xml → Report.Х.Form.Ф."""
+    parts = rel.replace("\\", "/").split("/")
+    if "Ext" in parts:
+        parts = parts[:parts.index("Ext")]
+    parts[-1] = re.sub(r"\.(xml|bin|bsl)$", "", parts[-1], flags=re.I)
+    if parts == ["Configuration"]:
+        return "Configuration"
+    if len(parts) < 2 or parts[0] not in MD_FOLDERS or len(parts) % 2:
+        return ""
+    name = [MD_FOLDERS[parts[0]], parts[1]]
+    for folder, item in zip(parts[2::2], parts[3::2]):
+        if folder not in MD_CHILD:
+            return ""
+        name += [MD_CHILD[folder], item]
+    return ".".join(name)
+
+
+def _verify_files(lst: list[str]) -> list[str]:
+    """Які файли звіряти після завантаження: самі файли списку, а для форми — ще й її модуль."""
+    out = []
+    for f in lst:
+        out.append(f)
+        if re.search(r"/Ext/Form\.(xml|bin)$", f, re.I):
+            out.append(f[:-len("Form.xml")] + "Form/Module.bsl")
+    return list(dict.fromkeys(out))
+
+
+def _norm(text: str, xml: bool) -> str:
+    text = text.lstrip("﻿").replace("\r\n", "\n")
+    return re.sub(r">\s+<", "><", re.sub(r"[ \t]+\n", "\n", text)).strip() if xml else \
+        "\n".join(ln.rstrip() for ln in text.split("\n")).strip()
+
+
+def _compare_dump(src: Path, dumped: Path, files: list[str]) -> dict:
+    """Файли, які мали завантажитись, проти того, що вивантажилось із бази після завантаження."""
+    same, differs, missing = 0, [], []
+    for f in files:
+        a, b = src / f, dumped / f
+        if not a.exists():
+            continue
+        if not b.exists():
+            missing.append(f)
+            continue
+        if f.lower().endswith(".bin"):
+            ok = a.read_bytes() == b.read_bytes()
+            line = ""
+        else:
+            xa = _norm(a.read_text(encoding="utf-8-sig", errors="replace"), f.lower().endswith(".xml"))
+            xb = _norm(b.read_text(encoding="utf-8-sig", errors="replace"), f.lower().endswith(".xml"))
+            ok = xa == xb
+            line = ""
+            if not ok and not f.lower().endswith(".xml"):
+                la, lb = xa.split("\n"), xb.split("\n")
+                i = next((i for i, (p, q) in enumerate(zip(la, lb)) if p != q), min(len(la), len(lb)))
+                line = f"рядок {i + 1}: у файлі «{(la[i] if i < len(la) else '')[:120]}», " \
+                       f"у базі «{(lb[i] if i < len(lb) else '')[:120]}»"
+        if ok:
+            same += 1
+        else:
+            differs.append(f + (f" ({line})" if line else ""))
+    return {"checked": same + len(differs) + len(missing), "same": same, "differs": differs[:30],
+            "missing_in_base": missing[:30]}
 
 
 def _load_summary(text: str) -> tuple[dict, list[str], str]:
@@ -1473,6 +1654,33 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
             _remember_run(logs, key, time.time() - t0, holder.get("log_lines", 0))
         return "done" if ok else "error"
 
+    def verify(v: dict) -> None:
+        """Після часткового завантаження: вивантажити ці ж обʼєкти й звірити з файлами (журнал платформи цього
+        не показує: «0 змінених» буває і коли все завантажено, і коли файл пропущено)."""
+        objects = [o for o in dict.fromkeys(_file_object(f) for f in v["files"]) if o]
+        if not objects:
+            job["verify"] = {"note": "для цих файлів звірка не підтримується"}
+            return
+        vdir = logs / f"{jid}-verify"
+        shutil.rmtree(vdir, ignore_errors=True)
+        vlist = logs / f"{jid}-verify-list.txt"
+        vlist.write_text("\n".join(objects), encoding="utf-8-sig")
+        vlog = logs / f"{jid}-verify.log"
+        stage("verify", vlog)
+        ok, text, _c, _t = launch(["/DumpConfigToFiles", str(vdir), "-Format", "Hierarchical", "-listFile", str(vlist)]
+                                  + (["-Extension", v["ext"]] if v.get("ext") else []), vlog, 1800)
+        if not ok:
+            job["verify"] = {"error": "не вдалося вивантажити обʼєкти для звірки", "log": text[-500:]}
+            return
+        res = _compare_dump(Path(v["src"]), vdir, _verify_files(v["files"]))
+        shutil.rmtree(vdir, ignore_errors=True)
+        job["verify"] = res
+        if res["differs"] or res["missing_in_base"]:
+            job["hint"] = ("Після завантаження в базі не те, що у файлах (verify.differs / missing_in_base). Для "
+                           "модуля форми перевірте, що в список потрапив Form.xml саме цієї форми; для нового обʼєкта "
+                           "— що він є в Configuration.xml. Повторіть designer_load з тим самим списком; якщо "
+                           "розбіжність лишається, завантажте весь каталог (без files).")
+
     def run():
         t0 = time.time()
         # state змінюємо лише наприкінці: доки триває перевірка після завантаження, операція ще «running»
@@ -1495,14 +1703,19 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
                 other = [ln.strip() for ln in full.splitlines() if ln.strip()]
                 if other:
                     job["log_other"] = [ln[:300] for ln in other[-10:]]
-                if ok and not (summary["нових"] or summary["змінених"] or summary["реєстрацію змінено"]):
-                    job["load_note"] = ("платформа не вивела рядків про нові чи змінені обʼєкти. Так буває, коли "
-                                        "змінено лише макети чи модулі: завантаження все одно виконано (код 0). "
-                                        "Звірити можна designer_dump(base, objects=[...], target_dir=<тимчасова папка>)")
                 if new_objects:
                     job["new_objects"] = new_objects[:30] + ([f"… ще {len(new_objects) - 30}"] if len(new_objects) > 30 else [])
+                if ok and job.get("_verify"):
+                    verify(job["_verify"])
+                elif ok and not (summary["нових"] or summary["змінених"] or summary["реєстрацію змінено"]):
+                    job["load_note"] = ("платформа не вивела рядків про нові чи змінені обʼєкти (так буває, коли "
+                                        "змінено лише модулі чи макети). Завантаження виконано з кодом 0, але звірки "
+                                        "не було: для повного каталогу вона не робиться")
+                job.pop("_verify", None)
             job["log"] = full[-(1500 if ok else 4000):]
             state = "done" if ok else "error"
+            if not ok:
+                _lock_hint(job, db, "\n".join(texts))
             if ok and check:
                 job["check"] = c = {"modes": check["ops"][1:], "log_file": str(logs / f"{jid}-check.log"),
                                     "state": "running"}
@@ -1584,6 +1797,37 @@ async def _designer_wait(job: dict, wait: int, verbose: bool = False) -> dict:
     return res
 
 
+DUMP_CHILDREN = ("Формы", "Макеты", "Команды")
+CHILD_KINDS = re.compile(r"^(.+)\.(Form|Template|Command|Форма|Макет|Команда)\.[^.]+$", re.I)
+
+
+def _dump_children_com(base: str, db: dict, objects: list[str]) -> tuple[list[str], list[str]]:
+    """Форми, макети й команди обʼєкта — окремі обʼєкти метаданих: з «-listFile» платформа вивантажує лише те,
+    що перелічено явно. Тому доповнюємо список ними з метаданих бази. Повертає (дочірні, невідомі імена)."""
+    c = _ctx(base, db)
+    out, unknown = [], []
+    for name in objects:
+        o = c.Метаданные.НайтиПоПолномуИмени(name)
+        if o is None:
+            unknown.append(name)
+            continue
+        for coll in DUMP_CHILDREN:
+            try:
+                out += [x.ПолноеИмя() for x in _items(getattr(o, coll))]
+            except Exception:  # noqa: BLE001 — у цього виду обʼєкта такої колекції немає
+                pass
+    return out, unknown
+
+
+def _dump_children_info(info: Path, objects: list[str]) -> list[str]:
+    """Запасний шлях без COM: дочірні форми/макети/команди з ConfigDumpInfo.xml попереднього вивантаження."""
+    if not info.exists():
+        return []
+    names = re.findall(r'<Metadata name="([^"]+)"', info.read_text(encoding="utf-8-sig", errors="replace"))
+    want = {o.lower() for o in objects}
+    return [n for n in names if (m := CHILD_KINDS.match(n)) and m.group(1).lower() in want]
+
+
 @mcp.tool()
 async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", extension: str = "",
                         objects: list[str] | None = None, overwrite_local: bool = False, wait: int = 110,
@@ -1594,6 +1838,8 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
     mode: auto (лише зміни, якщо вивантаження вже є; інакше повне) | full | changes.
     extension: імʼя розширення (список дає designer_extensions). objects: вивантажити лише ці обʼєкти
     (напр. ["Документ.РеализацияТоваровУслуг", "ОбщийМодуль.ОбщегоНазначения"]). Для великих конфігурацій це швидше.
+    Форми, макети й команди обʼєкта платформа сама не вивантажує, тож Міст додає їх зі складу обʼєкта в базі
+    (objects_total — скільки всього вивантажено); невідоме імʼя — помилка зі списком таких імен.
     Якщо в каталозі є незакомічені правки, вивантаження зупиниться, щоб їх не стерти: закомітьте їх у git.
     overwrite_local=true стирає їх. Вказуйте, лише якщо користувач прямо про це попросив.
     wait: скільки секунд чекати результату (потім викликайте designer_status)."""
@@ -1609,9 +1855,30 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
             if problem:
                 raise BridgeError(problem)
         ops = ["/DumpConfigToFiles", str(out), "-Format", "Hierarchical"]
+        extra: dict = {}
         if objects:
+            objects = [o.strip() for o in objects if o.strip()]
+            roots = [o for o in objects if not CHILD_KINDS.match(o)]
+            children: list[str] = []
+            if roots and not ext:
+                try:
+                    children, unknown = await _run(_dump_children_com, base, db, roots)
+                    if unknown:
+                        raise BridgeError(f"у конфігурації бази немає обʼєктів: {unknown}. Формат: Report.Имя / "
+                                          "Отчет.Имя, Document.Имя / Документ.Имя; список дає list_metadata")
+                    await _run(_disconnect, base)
+                except BridgeError:
+                    raise
+                except Exception as e:  # noqa: BLE001 — немає COM (база зайнята тощо): беремо з ConfigDumpInfo
+                    children = _dump_children_info(Path(v["project_dir"]) / "src" / "cf" / "ConfigDumpInfo.xml", roots)
+                    extra["children_note"] = (f"метадані бази недоступні ({str(e)[:150]}); форми й макети взято з "
+                                              "ConfigDumpInfo.xml попереднього вивантаження" if children else
+                                              f"метадані бази недоступні ({str(e)[:150]}): форми й макети не додано, "
+                                              "перелічіть їх явно (Report.Имя.Form.Ф, Report.Имя.Template.М)")
+            objects = list(dict.fromkeys(objects + children))
+            extra["objects_total"] = len(objects)
             listfile = logs / f"dump-list-{base}-{_stamp()}.txt"
-            listfile.write_text("\n".join(o.strip() for o in objects if o.strip()), encoding="utf-8-sig")
+            listfile.write_text("\n".join(objects), encoding="utf-8-sig")
             ops += ["-listFile", str(listfile)]
             kind = "partial"
         else:
@@ -1621,7 +1888,7 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
         if ext:
             ops += ["-Extension", ext]
         job = _designer_start(base, "dump", db, ops, logs, {"dir": str(out), "mode": kind, "extension": ext,
-                                                            "overwrite_local": overwrite_local})
+                                                            "overwrite_local": overwrite_local, **extra})
         return await _designer_wait(job, wait, verbose)
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -1719,7 +1986,7 @@ def _form_parts(src: Path, lst: list[str]) -> tuple[list[str], list[str]]:
 @mcp.tool()
 async def designer_load(base: str, files: list[str] | None = None, source_dir: str = "", update_db: bool = False,
                         extension: str = "", check: bool = False, check_timeout: int = 0, wait: int = 110,
-                        verbose: bool = False) -> dict:
+                        verbose: bool = False, verify: bool = True) -> dict:
     """Завантажити XML-файли в конфігурацію копії (/LoadConfigFromFiles), за потреби одразу оновити БД (/UpdateDBCfg).
     Потрібен config_access = load. Перед цим зробіть обовʼязкові перевірки з project_info (BSL LS тощо) і коміт.
     files: відносні шляхи для часткового завантаження (напр. "CommonModules/Х/Ext/Module.bsl", "Catalogs/Y.xml");
@@ -1730,8 +1997,11 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
     update_db=true оновлює БД одразу після завантаження, окремого виклику не треба.
     check=true після успішного завантаження запускає синтакс-контроль (як designer_check з baseline="compare")
     і повертає в полі check лише нові помилки; check_timeout — як у designer_check.
-    Етапи видно в stage: load → update_db → check → done. Після завантаження load_summary («нових: N, змінених: M»)
-    і new_objects. Стан check_timeout — перевірка зависла й зупинена; check_failed — у перевірці є помилки.
+    Етапи видно в stage: load → update_db → verify → check → done. Після завантаження load_summary («нових: N,
+    змінених: M») і new_objects. Платформа часто не пише в журнал про змінені модулі, тож «змінених: 0» нічого не
+    доводить. Тому для files Міст після завантаження вивантажує ці ж обʼєкти й звіряє з файлами (verify=true за
+    замовчуванням; для форми звіряється і її Module.bsl): verify = {checked, same, differs, missing_in_base}.
+    differs — що в базі не так, як у файлі (для .bsl з першим різним рядком). Стан check_timeout — перевірка зависла й зупинена; check_failed — у перевірці є помилки.
     Якщо платформа впала на старті (код 0xC0000005, журнал порожній), Міст один раз повторює запуск (поле retried).
     Перед завантаженням Міст шукає повтори UUID (обʼєкт чи реквізит скопійовано без нових UUID): платформа
     на них відповідає лише «Помилка перетворення даних XML» без місця.
@@ -1763,6 +2033,8 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
             listfile.write_text("\n".join(str(src / f) for f in lst), encoding="utf-8-sig")
             ops += ["-listFile", str(listfile), "-partial", "-updateConfigDumpInfo"]
             extra["files"] = lst
+            if verify:
+                extra["_verify"] = {"files": lst, "src": str(src), "ext": ext}
         problems, note = await asyncio.to_thread(guard.uuid_conflicts, src, extra.get("files"))
         if problems:
             more = f" та ще {len(problems) - 15}" if len(problems) > 15 else ""
@@ -1927,6 +2199,50 @@ def _epf_src(v: dict, src: str) -> Path:
     return f
 
 
+def _epf_prepare(f: Path, work: Path) -> tuple[Path, list[str]]:
+    """Типові помилки XML зовнішньої обробки, перенесеної з конфігурації (або навпаки), на яких збирання падає
+    з малозрозумілою помилкою:
+    - VariantsStorage з посиланням на сховище конфігурації — у зовнішнього звіту його бути не може;
+    - тип cfg:DataProcessorObject.<своє імʼя> / cfg:ReportObject.<своє імʼя> замість External…Object.
+    Вихідні файли не змінюються: виправляється копія в службовому каталозі, а у відповіді — що й де виправлено,
+    щоб перенести у свої файли. Повертає (кореневий XML для збирання, список виправлень)."""
+    text = f.read_text(encoding="utf-8-sig", errors="replace")
+    m = re.search(r"<Name>([^<]+)</Name>", text)
+    own = m.group(1).strip() if m else f.stem
+    rules = [
+        (re.compile(r"<VariantsStorage>[^<]+</VariantsStorage>"), "<VariantsStorage/>",
+         "VariantsStorage вказує на сховище конфігурації: у зовнішньому звіті має бути порожнім"),
+        (re.compile(rf"cfg:DataProcessorObject\.{re.escape(own)}\b"), f"cfg:ExternalDataProcessorObject.{own}",
+         f"cfg:DataProcessorObject.{own} → cfg:ExternalDataProcessorObject.{own}"),
+        (re.compile(rf"cfg:ReportObject\.{re.escape(own)}\b"), f"cfg:ExternalReportObject.{own}",
+         f"cfg:ReportObject.{own} → cfg:ExternalReportObject.{own}"),
+    ]
+    files = [f] + ([p for p in (f.parent / f.stem).rglob("*.xml")] if (f.parent / f.stem).is_dir() else [])
+    fixes: list[str] = []
+    for p in files:
+        t = p.read_text(encoding="utf-8-sig", errors="replace")
+        for rx, _rep, why in rules:
+            for mm in rx.finditer(t):
+                fixes.append(f"{p.relative_to(f.parent)}:{t.count(chr(10), 0, mm.start()) + 1}: {why}")
+    if not fixes:
+        return f, []
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    shutil.copy2(f, work / f.name)
+    if (f.parent / f.stem).is_dir():
+        shutil.copytree(f.parent / f.stem, work / f.stem)
+    for p in [work / f.name] + list((work / f.stem).rglob("*.xml")):
+        raw = p.read_bytes()
+        bom = raw.startswith(b"\xef\xbb\xbf")
+        t = raw.decode("utf-8-sig", errors="replace")
+        new = t
+        for rx, rep, _why in rules:
+            new = rx.sub(rep, new)
+        if new != t:
+            p.write_bytes((b"\xef\xbb\xbf" if bom else b"") + new.encode("utf-8"))
+    return work / f.name, fixes
+
+
 @mcp.tool()
 async def epf_build(base: str, src: str, epf: str = "", check: bool = True, wait: int = 180) -> dict:
     """Зібрати зовнішню обробку чи звіт з XML у файл у <project_dir>\\epf (звідти її бере enterprise_run).
@@ -1941,8 +2257,13 @@ async def epf_build(base: str, src: str, epf: str = "", check: bool = True, wait
         name = epf or (f.stem + kind_ext)
         out = _in_project(v, str(Path("epf") / name), "файл обробки")
         out.parent.mkdir(parents=True, exist_ok=True)
-        job = _epf_job(base, "epf_build", _epf_build_cmd(v, v8, f, out, check), logs,
-                       {"src": str(f), "epf": str(out)},
+        build_src, fixes = _epf_prepare(f, logs / f"epf-src-{_stamp()}")
+        extra = {"src": str(f), "epf": str(out)}
+        if fixes:
+            extra["fixed_in_build"] = fixes[:30]
+            extra["fixed_note"] = ("Ці місця виправлено лише в копії для збирання; ваші файли не змінено. "
+                                   "Перенесіть виправлення у вихідні XML, щоб надалі не залежати від цього.")
+        job = _epf_job(base, "epf_build", _epf_build_cmd(v, v8, build_src, out, check), logs, extra,
                        done=lambda j: j.update(sha256=bc.file_sha256(out)) if j["state"] == "done" and out.exists() else None)
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
@@ -1957,7 +2278,9 @@ async def epf_check(base: str, src: str, wait: int = 180) -> dict:
         v, db, logs, v8 = _epf_ctx(base)
         f = _epf_src(v, src)
         tmp = logs / f"check-{_stamp()}.epf"
-        job = _epf_job(base, "epf_check", _epf_build_cmd(v, v8, f, tmp, True), logs, {"src": str(f)},
+        build_src, fixes = _epf_prepare(f, logs / f"epf-src-{_stamp()}")
+        job = _epf_job(base, "epf_check", _epf_build_cmd(v, v8, build_src, tmp, True), logs,
+                       {"src": str(f), **({"fixed_in_build": fixes[:30]} if fixes else {})},
                        done=lambda j: tmp.unlink(missing_ok=True))
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001

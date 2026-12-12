@@ -242,6 +242,8 @@ def _install_cc_skills(project: Path, cc: Path, agent: str, python: str) -> tupl
     if r is not None and r.returncode:
         why = (r.stderr or r.stdout).strip()[-200:] or "процес завершився без повідомлення"
         return [], [f"{rel}: скіли 1С не встановлено (код {r.returncode}: {why}). Повторіть «Файли проєкту»"]
+    import bas_cc_patch  # копії скриптів у проєкті — з тими ж виправленнями, що й у самих скілах
+    bas_cc_patch.patch_tree(project)
     n = 0
     q = python
     for md in (project / rel).glob("*/SKILL.md"):

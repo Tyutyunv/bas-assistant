@@ -999,6 +999,15 @@ async def project_info(base: str) -> dict:
         if v.get("project_dir_auto"):
             res["hint"] = ("Робоча папка за замовчуванням лежить у каталозі даних асистента. Інше місце: "
                            "settings_update_base(base, {\"project_dir\": \"...\"}).")
+        if v.get("project_dir"):
+            # проєкти, створені раніше, могли лишитися без автора комітів, а коміт перед правками обовʼязковий
+            try:
+                import bas_project
+                ident = bas_project._git_identity(Path(v["project_dir"]))
+                if ident:
+                    res["git_identity"] = ident
+            except Exception:  # noqa: BLE001
+                pass
         audit({"tool": "project_info", "base": base})
         return res
     except Exception as e:  # noqa: BLE001
@@ -2099,6 +2108,9 @@ def _cc_script(name: str) -> Path:
     f = Path(cc or "") / ".claude" / "skills" / name / "scripts" / f"{name}.py"
     if not cc or not f.exists():
         raise BridgeError("не знайдено скіли 1С (cc-1c-skills). Відкрийте Пульт → «Стан системи» і натисніть «Встановити»")
+    if name == "epf-build":  # скіли могли оновити повз Міст: виправлення накладаються тут же (повторно — ні)
+        import bas_cc_patch
+        bas_cc_patch.patch_tree(Path(cc))
     return f
 
 
@@ -2182,8 +2194,10 @@ def _epf_build_cmd(v: dict, v8: str, src: Path, out: Path, check: bool) -> list[
     cmd = [sys.executable, "-X", "utf8", str(_cc_script("epf-build")), "-V8Path", v8, "-SourceFile", str(src),
            "-OutputFile", str(out), "-Checks", "modules,handlers" if check else "off", "-Context", ctx]
     cf = Path(v["project_dir"]) / "src" / "cf"
-    if check and (cf / "Configuration.xml").exists():
-        cmd += ["-ConfigSrc", str(cf)]  # щоб перевірка бачила загальні модулі конфігурації
+    if (cf / "Configuration.xml").exists():
+        # завжди, не лише з перевіркою: звідси перевірка бере загальні модулі, а заглушки спільних картинок —
+        # справжні UUID (інакше випадкові)
+        cmd += ["-ConfigSrc", str(cf)]
     return cmd
 
 
@@ -2243,6 +2257,42 @@ def _epf_prepare(f: Path, work: Path) -> tuple[Path, list[str]]:
     return work / f.name, fixes
 
 
+def _epf_why(job: dict, src: Path) -> None:
+    refs = _epf_explain(src, job.get("log", ""))
+    if refs:
+        job["likely_cause"] = refs
+        job["likely_cause_note"] = ("Платформа не прочитала вихідні файли. Найімовірніше, через ці посилання: у тимчасовій "
+                                    "базі їх немає. Приберіть їх з форми або замініть (наприклад, картинку — вбудованою).")
+
+
+# Обʼєкти конфігурації, яких тимчасова база-заглушка не створює: якщо форма посилається на них, платформа не
+# читає Form.xml і пише лише «Исключение XDTO». Спільні картинки заглушка робить завдяки виправленню Мосту.
+STUB_MISSING_RX = re.compile(r"\b(StyleItem|Style|CommonTemplate|CommonForm|CommonCommand|CommandGroup|"
+                             r"CommonAttribute|SessionParameter|FunctionalOption)\.([^\W\d][\w]*)")
+SOURCE_REJECT_RX = re.compile(r"XDTO|не приняла исходники|failed to create stub", re.I)
+
+
+def _epf_explain(src: Path, log: str) -> list[str]:
+    """Після «платформа не приняла исходники»: назвати посилання форм на обʼєкти, яких немає в заглушці."""
+    if not SOURCE_REJECT_RX.search(log or ""):
+        return []
+    root = src.parent / src.stem
+    found: dict[str, set] = {}
+    for p in [src] + (list(root.rglob("*.xml")) if root.is_dir() else []):
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for m in STUB_MISSING_RX.finditer(text):
+            found.setdefault(f"{m.group(1)}.{m.group(2)}", set()).add(str(p.relative_to(src.parent)))
+    out = [f"{ref} (у {', '.join(sorted(files)[:3])}): тимчасова база для збирання такого обʼєкта не створює"
+           for ref, files in sorted(found.items())]
+    cp = re.search(r"CommonPicture\.([^\W\d]\w*)", log or "")
+    if cp:
+        out.append(f"CommonPicture.{cp.group(1)}: перевірте Пульт → «Стан системи» → «Виправлення Мосту для скілів 1С»")
+    return out[:20]
+
+
 @mcp.tool()
 async def epf_build(base: str, src: str, epf: str = "", check: bool = True, wait: int = 180) -> dict:
     """Зібрати зовнішню обробку чи звіт з XML у файл у <project_dir>\\epf (звідти її бере enterprise_run).
@@ -2263,8 +2313,13 @@ async def epf_build(base: str, src: str, epf: str = "", check: bool = True, wait
             extra["fixed_in_build"] = fixes[:30]
             extra["fixed_note"] = ("Ці місця виправлено лише в копії для збирання; ваші файли не змінено. "
                                    "Перенесіть виправлення у вихідні XML, щоб надалі не залежати від цього.")
-        job = _epf_job(base, "epf_build", _epf_build_cmd(v, v8, build_src, out, check), logs, extra,
-                       done=lambda j: j.update(sha256=bc.file_sha256(out)) if j["state"] == "done" and out.exists() else None)
+        def done(j):
+            if j["state"] == "done" and out.exists():
+                j["sha256"] = bc.file_sha256(out)
+            elif j["state"] == "error":
+                _epf_why(j, f)
+
+        job = _epf_job(base, "epf_build", _epf_build_cmd(v, v8, build_src, out, check), logs, extra, done=done)
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -2281,7 +2336,7 @@ async def epf_check(base: str, src: str, wait: int = 180) -> dict:
         build_src, fixes = _epf_prepare(f, logs / f"epf-src-{_stamp()}")
         job = _epf_job(base, "epf_check", _epf_build_cmd(v, v8, build_src, tmp, True), logs,
                        {"src": str(f), **({"fixed_in_build": fixes[:30]} if fixes else {})},
-                       done=lambda j: tmp.unlink(missing_ok=True))
+                       done=lambda j: (tmp.unlink(missing_ok=True), j["state"] == "error" and _epf_why(j, f)))
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
         return _err(e)

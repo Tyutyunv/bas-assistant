@@ -130,6 +130,8 @@ def install_cc_skills(python: str) -> str:
             _run([python, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r", str(new / "requirements.txt")],
                  "не вдалося встановити бібліотеки Python для скілів", 900)
         _swap(new, dst)
+    import bas_cc_patch  # власні виправлення, яких ще немає в upstream (спільні картинки в EPF тощо)
+    bas_cc_patch.patch_tree(dst)
     return str(dst)
 
 

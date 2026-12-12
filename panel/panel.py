@@ -613,6 +613,13 @@ class Api:
         add("ok" if tools["cc_skills"] else "warn", "Скіли 1С (cc-1c-skills)",
             tools["cc_skills"] or "Не встановлено. Без них агент не має інструментів для метаданих, форм, розширень, EPF і СКД.",
             None if tools["cc_skills"] else {"action": "install_cc_skills", "label": "Встановити"})
+        if tools["cc_skills"]:
+            st = tools.get("cc_patch", "")
+            good = st in ("накладено", "не потрібне (є в cc-1c-skills)")
+            add("ok" if good else "warn", "Виправлення Мосту для скілів 1С",
+                f"Спільні картинки у формах обробок (збирання EPF): {st}" + ("" if good else
+                ". Без нього обробки з картинками конфігурації не збираються. Міст накладе його при наступному "
+                "збиранні обробки або після «Встановити» скілів знову."))
         add("ok" if tools["java"] else "warn", "Java (для BSL Language Server)",
             tools["java"] or "Не знайдено. Потрібна для перевірки коду BSL Language Server.",
             None if tools["java"] else {"action": "install_java", "label": "Встановити"})

@@ -99,6 +99,12 @@ def dev_tools(cfg: dict | None = None) -> dict:
     bsl = t.get("bsl_ls") if t.get("bsl_ls") and Path(t["bsl_ls"]).exists() else _glob_last(
         [str(VENDOR_DIR / "bsl-ls" / "bsl-language-server-*-exec.jar"), r"C:\1C-AI\mcp\bsl-language-server-*-exec.jar"])
     res = {"cc_skills": cc, "java": java, "bsl_ls": bsl}
+    if cc:
+        try:
+            import bas_cc_patch
+            res["cc_patch"] = bas_cc_patch.status(cc)
+        except Exception as e:  # noqa: BLE001
+            res["cc_patch"] = f"error: {e}"
     res["bsl_ls_cmd"] = (f'"{java}" -jar "{bsl}" --analyze --srcDir <каталог> --workspaceDir <каталог> --reporter console' if java and bsl else "")
     res["missing"] = [n for n, k in (("скіли 1С (cc-1c-skills)", cc), ("Java 17+", java), ("BSL Language Server", bsl)) if not k]
     return res

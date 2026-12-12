@@ -49,6 +49,58 @@ class Helpers(unittest.TestCase):
         clean.write_text("<ExternalDataProcessor><Name>Чистий</Name></ExternalDataProcessor>", encoding="utf-8")
         self.assertEqual(b._epf_prepare(clean, src / "work2"), (clean, []))
 
+    def test_cc_patch_common_pictures_and_config_src(self):
+        import bas_cc_patch as cp
+        stub = ("import os, re\n\ndef write_common_module_stubs(cfg_dir, ns_decl, common_modules):\n    pass\n\n"
+                "def main():\n    common_modules = scan_common_modules(args.SourceDir, args.ConfigSrc)\n"
+                "    need_cfg = has_ref_types or embed_requested or len(common_modules) > 0\n"
+                "    if need_cfg:\n        child_xml = ''\n"
+                "        for cm_name in common_modules:\n            child_xml += 'x'\n"
+                "        write_common_module_stubs(cfg_dir, ns_decl, common_modules)\n")
+        new, st = cp.patch_text(stub.replace("\n", "\r\n"))
+        self.assertEqual(st, "applied")
+        self.assertIn("\r\n", new)  # кінці рядків файлу зберігаються
+        compile(new, "stub", "exec")
+        self.assertIn("write_common_picture_stubs(cfg_dir, ns_decl, common_pictures, args.ConfigSrc)", new)
+        self.assertEqual(cp.patch_text(new)[1], "already")  # повторно не накладається
+        self.assertTrue(cp.patch_text("def main():\n    pass\n")[1].startswith("error"))  # upstream переписали
+        build = ("    check_config_src = resolve_config_src(args) if check_list else None\n"
+                 "        if embed and check_config_src:\n")
+        nb, st = cp.patch_build_text(build)
+        self.assertEqual(st, "applied")
+        self.assertIn("if (check_list or args.ConfigSrc)", nb)
+        self.assertEqual(cp.patch_build_text(nb)[1], "already")
+        root = TMP / f"cc-{time.time_ns()}"
+        d = root / ".claude" / "skills" / "epf-build" / "scripts"
+        d.mkdir(parents=True)
+        (d / "stub-db-create.py").write_text(stub, encoding="utf-8")
+        (d / "epf-build.py").write_text(build, encoding="utf-8")
+        self.assertEqual(cp.status(root), "НЕ накладено")
+        self.assertEqual(set(cp.patch_tree(root).values()), {"applied"})
+        self.assertEqual(cp.status(root), "накладено")
+
+    def test_epf_explain_names_missing_objects(self):
+        src = TMP / f"epfx-{time.time_ns()}"
+        (src / "Обр" / "Forms" / "Ф" / "Ext").mkdir(parents=True)
+        root = src / "Обр.xml"
+        root.write_text("<ExternalDataProcessor/>", encoding="utf-8")
+        (src / "Обр" / "Forms" / "Ф" / "Ext" / "Form.xml").write_text(
+            "<xr:Ref>StyleItem.ВажныйЦвет</xr:Ref><xr:Ref>CommonPicture.Успешно32</xr:Ref>", encoding="utf-8")
+        log = "Исключение XDTO при чтении CommonPicture.Успешно32\nError: платформа не приняла исходники"
+        why = b._epf_explain(root, log)
+        self.assertTrue(any(w.startswith("StyleItem.ВажныйЦвет") for w in why), why)
+        self.assertTrue(any(w.startswith("CommonPicture.Успешно32") for w in why), why)
+        self.assertEqual(b._epf_explain(root, "Error: module syntax"), [])
+
+    def test_epf_build_passes_config_src_without_check(self):
+        proj = TMP / f"proj-{time.time_ns()}"
+        (proj / "src" / "cf").mkdir(parents=True)
+        (proj / "src" / "cf" / "Configuration.xml").write_text("<x/>", encoding="utf-8")
+        with mock.patch.object(b, "_cc_script", lambda n: Path("epf-build.py")):
+            cmd = b._epf_build_cmd({"project_dir": str(proj)}, "1cv8", proj / "a.xml", proj / "a.epf", False)
+        self.assertIn("-ConfigSrc", cmd)
+        self.assertEqual(cmd[cmd.index("-Checks") + 1], "off")
+
     def test_write_ops_detection(self):
         self.assertTrue(b.WRITE_OPS.search("Об = Д.ПолучитьОбъект(); Об.Записать();"))
         self.assertTrue(b.WRITE_OPS.search("Об.Write(DocumentWriteMode.Posting)"))

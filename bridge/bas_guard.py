@@ -142,6 +142,17 @@ def _git(out: Path, *args: str) -> subprocess.CompletedProcess:
                         timeout=180)
 
 
+def was_deleted(out: Path, rel: str) -> bool:
+    """Файл був у git, а в каталозі його вже немає (на відміну від одруку в назві)."""
+    if not shutil.which("git"):
+        return False
+    try:
+        r = _git(out, "log", "-1", "--format=%h", "--", rel)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0 and bool(r.stdout.strip())
+
+
 def _git_changes(out: Path) -> list[str] | None:
     """Незакомічені файли в каталозі; None — git тут нічого не захищає (немає git, не репозиторій, каталог ігнорується)."""
     if not shutil.which("git"):

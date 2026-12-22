@@ -106,6 +106,149 @@ class Helpers(unittest.TestCase):
         self.assertTrue(b.WRITE_OPS.search("Об.Write(DocumentWriteMode.Posting)"))
         self.assertIsNone(b.WRITE_OPS.search("Результат = Справочники.Х.НайтиПоКоду(\"1\").Наименование;"))
 
+    def preview(self, code, test=False, **res):
+        full = {"success": True, "dry_run": True, "result": "", "error": "", "messages": "", "safe_mode": True, **res}
+        db = {"access": "data", "confirm": "none"}
+        with mock.patch.object(b, "allowed_base", lambda *a: ({}, db)), mock.patch.object(b, "audit", lambda r: None), \
+                mock.patch.object(b, "_fingerprint", lambda d: "fp"), \
+                mock.patch.object(b, "_exec", lambda *a, **k: dict(full)):
+            return asyncio.run(b.preview_code("x", code, test=test))
+
+    def test_read_only_follows_the_event_log(self):
+        call = "Обр = Обработки.Імпорт.Создать(); Обр.Завантажити();"  # запис усередині конфігурації
+        r = self.preview(call, data_written=["Документ.Х: створено 2"])
+        self.assertNotIn("read_only", r)
+        self.assertNotIn("лише читає", r["next"])
+        self.assertTrue(self.preview(call, data_written=[])["read_only"])
+        r = self.preview(call)  # журнал недоступний
+        self.assertNotIn("read_only", r)
+        self.assertIn("невідомо", r["next"])
+        self.assertNotIn("read_only", self.preview('ХранилищеОбщихНастроек.Сохранить("а", "б", 1);', data_written=[]))
+
+    def test_test_run_cannot_be_applied(self):
+        before = set(b._pending)
+        r = self.preview("Об.Записать();", test=True, data_written=["Документ.Х: створено 1"])
+        self.assertTrue(r["success"] and r["test"], r)
+        self.assertNotIn("change_id", r)
+        self.assertEqual(set(b._pending), before)
+        self.assertIn("change_id", self.preview("Об.Записать();"))
+
+    def exec_answer(self, **ans):
+        full = {"Успех": False, "Пробно": True, "Результат": "", "Ошибка": "", "Сообщения": "", "БезопасныйРежим": True,
+                "ТранзакцияНарушена": False, "ЖурналОшибок": "", "ЖурналПрочитан": True, "Записано": "", **ans}
+        epf = mock.Mock()
+        epf.ВыполнитьКод.return_value = mock.Mock(**full)
+        with mock.patch.object(b, "_exec_epf", lambda *a: epf):
+            return b._exec("x", {}, "код", True)
+
+    def test_hidden_posting_reason_is_explained(self):
+        err = "Не вдалося провести \"Документ 1\"!"
+        self.assertIn("post_test", self.exec_answer(Ошибка=err).get("warning", ""))
+        self.assertIn("post_test", self.exec_answer(Успех=True, Результат=err).get("warning", ""))
+        self.assertNotIn("warning", self.exec_answer(Ошибка=err, Сообщения="Не заповнено договір"))
+        self.assertIn("приберіть Попытка", self.exec_answer(Ошибка="вже відбувалися помилки").get("warning", ""))
+
+    def test_xml_is_compared_by_content(self):
+        import bas_xmldiff as x
+        ns = 'xmlns:s="urn:s" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+        d = lambda p, q: x.differences(x.parse(p.encode()), x.parse(q.encode()))  # noqa: E731
+        self.assertEqual(d(f'<S {ns}><s:a>1</s:a><s:b xsi:type="s:T">2</s:b><Comment/></S>',
+                           '<S xmlns:q="urn:s" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n'
+                           '  <q:b xsi:type="q:T">2</q:b>\n  <q:a>1</q:a>\n</S>'), [])
+        items = '<Form><ChildItems><Button name="А"/><Label name="Б"/></ChildItems></Form>'
+        swapped = '<Form><ChildItems><Label name="Б"/><Button name="А"/></ChildItems></Form>'
+        self.assertTrue(d(items, swapped))  # порядок елементів форми має значення
+        self.assertTrue(d("<A><i>1</i><i>2</i></A>", "<A><i>2</i><i>1</i></A>"))
+        r = d("<A><p><v>1</v></p><n>x</n></A>", "<A><p><v>2</v></p><n>x</n></A>")
+        self.assertEqual(len(r), 1)
+        self.assertIn("A/p[1]/v[1]", r[0])
+        plan = "<ExchangePlanContent><Item><M>{}</M></Item><Item><M>{}</M></Item></ExchangePlanContent>"
+        self.assertEqual(d(plan.format("А", "Б"), plan.format("Б", "А")), [])
+        bar = '<Form><AutoCommandBar name="П" id="-1">{}</AutoCommandBar></Form>'
+        self.assertEqual(d(bar.format("<Autofill>true</Autofill>"), bar.format("")), [])
+        self.assertTrue(d(bar.format("<Autofill>false</Autofill>"), bar.format("")))
+        self.assertTrue(d("<Table><Autofill>true</Autofill></Table>", "<Table/>"))
+
+    def test_load_accepts_git_diff_list(self):
+        import subprocess
+        proj = TMP / f"gd-{time.time_ns()}"
+        src = proj / "src" / "cf"
+        for rel in ("Reports/Х/Templates/М/Ext/Template.xml", "Reports/Х/Templates/М/Ext/Template/ru.html",
+                    "Catalogs/Старий.xml", "Configuration.xml", "Ext/SessionModule.bsl", "NOTES.md",
+                    "Catalogs/нотатки.txt"):
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text("x", encoding="utf-8")
+        (proj / "README.md").write_text("x", encoding="utf-8")
+        for a in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "1"]):
+            subprocess.run(["git", "-C", str(proj), *a], check=True, stdin=subprocess.DEVNULL)
+        (src / "Catalogs/Старий.xml").unlink()
+        lst, skipped = b._load_files(src, proj, ["src/cf/Reports/Х/Templates/М/Ext/Template/ru.html", "README.md",
+                                                 "src/cf/ConfigDumpInfo.xml", "src/cf/Catalogs/Старий.xml",
+                                                 "src/cf/Catalogs/Одрук.xml", "src/cf/NOTES.md",
+                                                 "src/cf/Catalogs/нотатки.txt"])
+        self.assertEqual(lst, ["Reports/Х/Templates/М/Ext/Template/ru.html", "Catalogs/Одрук.xml"])
+        self.assertEqual(len(skipped), 5)
+        self.assertEqual(b._form_parts(src, lst[:1])[0], ["Reports/Х/Templates/М/Ext/Template.xml"])
+        self.assertEqual(b._form_parts(src, ["Ext/SessionModule.bsl", "Configuration.xml"])[0], ["Configuration.xml"])
+        self.assertEqual(b._form_parts(src, ["Ext/SessionModule.bsl"])[0], ["Ext/SessionModule.bsl"])  # далі — помилка
+
+    def test_relative_dir_is_inside_project(self):
+        v = {"project_dir": str(TMP / "pr")}
+        self.assertEqual(b._dev_dir(v, "src/tmp", ""), TMP / "pr" / "src" / "tmp")
+        self.assertEqual(b._dev_dir(v, "", "Р"), TMP / "pr" / "src" / "cfe" / "Р")
+        with self.assertRaises(b.BridgeError):
+            b._dev_dir({}, "", "")
+
+    def test_ref_params(self):
+        c = mock.Mock()
+        c.ПредопределенноеЗначение.side_effect = lambda n: "→" + n
+        self.assertEqual(b._query_param(c, {"$ref": "ПланСчетов.Хозрасчетный.Товары"}), "→ПланСчетов.Хозрасчетный.Товары")
+        b.check_params({"С": [{"$ref": "Справочник.Х", "uuid": "0a1b2c3d-0000-0000-0000-000000000001"}]})
+        for bad in ({"$ref": "Х"}, {"$ref": "Справочник.Х"}, {"$ref": "А.Б.В", "uuid": "1"}, {"$ref": "А.Б.В", "з": 1}):
+            with self.assertRaises(b.BridgeError):
+                b.check_params({"С": bad})
+
+    def test_near_names(self):
+        names = ["СчетаУчетаРасчетовСКонтрагентами", "КурсыВалют", "ЦеныНоменклатуры"]
+        self.assertEqual(b._near("СчетаРасчетовСКонтрагентами", names)[0], "СчетаУчетаРасчетовСКонтрагентами")
+        self.assertEqual(b._near("ЩосьЗовсімІнше", names), [])
+
+    def test_params_file_only_from_project(self):
+        proj = TMP / f"pf-{time.time_ns()}"
+        proj.mkdir()
+        (proj / "д.json").write_text('{"А": 1, "Б": 2}', encoding="utf-8")
+        (proj / "x.xml").write_text("<x/>", encoding="utf-8")
+        with mock.patch.object(b, "_view_of", lambda base: {"project_dir": str(proj), "exchange_dir": ""}):
+            self.assertEqual(b._with_params_file("t", {"Б": 3}, "д.json"), {"А": 1, "Б": 3})
+            self.assertEqual(b._with_params_file("t", None, "x.xml"), {"Текст": "<x/>"})
+            for bad in ("../" + proj.name + "x", str(Path(b.__file__))):
+                with self.assertRaises(b.BridgeError):
+                    b._with_params_file("t", None, bad)
+
+    def test_epf_sources_from_other_projects(self):
+        own, other = TMP / "own", TMP / "other"
+        with mock.patch.object(b, "load_config", lambda: {"bases": {"o": {"copy": True, "dev": {"project_dir": str(other)}}}}), \
+                mock.patch("tempfile.gettempdir", lambda: str(TMP / "tmpdir")):
+            v = {"project_dir": str(own)}
+            self.assertTrue(b._in_project(v, str(other / "src"), "x", others=True))
+            self.assertTrue(b._in_project(v, str(TMP / "tmpdir" / "a"), "x", others=True))
+            for path, others in ((str(other / "src"), False), (str(TMP / "third"), True), ("../third", True)):
+                with self.assertRaises(b.BridgeError):
+                    b._in_project(v, path, "x", others=others)
+
+    def test_window_opened_from_the_launcher_list(self):
+        app = TMP / "appdata"
+        (app / "1C" / "1CEStart").mkdir(parents=True, exist_ok=True)
+        (app / "1C" / "1CEStart" / "ibases.v8i").write_text(
+            '[Моя копія]\nConnect=File="D:\\Бази\\Х";\n[Сервер]\nConnect=Srvr="s1";Ref="db";\n', encoding="utf-8-sig")
+        with mock.patch.dict(b.os.environ, {"APPDATA": str(app)}):
+            self.assertEqual(b._launcher_names({"path": "D:\\Бази\\Х\\"}), ["Моя копія"])
+            self.assertEqual(b._launcher_names({"server": "S1", "ref": "DB"}), ["Сервер"])
+
+    def test_written_summary(self):
+        self.assertEqual(b._written("New|Справочник.Х|2\nPost|Документ.У|1\n"),
+                         ["Документ.У: проведено 1", "Справочник.Х: створено 2"])
+
     def test_resolve_base_by_name_and_path(self):
         cfg = {"bases": {"business-automation-software-f": {"name": "Бухгалтерія (копія)", "copy": True}}}
         reg = {"business-automation-software-f": {"path": "D:\\Бази\\Бух"}}
@@ -168,6 +311,25 @@ class Helpers(unittest.TestCase):
         s = b._post_summary(rows)
         self.assertEqual((s["total"], s["ok"], s["errors_count"]), (2, 1, 1))
         self.assertEqual(s["errors"][0]["error"], "Нема залишку")
+
+    def test_post_code_answer(self):
+        def view(row, platform=""):
+            log = TMP / f"pc-{time.time_ns()}.log"
+            log.write_text("СТАРТ\n" + row, encoding="utf-8")
+            Path(str(log)[:-4] + ".platform.log").write_text(platform, encoding="utf-8")
+            data = TMP / "code.txt"
+            data.write_text("x", encoding="utf-8")
+            r = b._post_view({"state": "done", "post_code": True, "post_files": [str(data)], "log_file": str(log)}, {})
+            self.assertFalse(data.exists())  # код і дані в каталозі обміну не лишаються
+            return r
+        r = view("1\tERROR\tкод\t\tНе вдалося провести", "BAS-DOC 1\nНе заповнено Організація\nBAS-DOC-END")
+        self.assertFalse(r["success"])
+        self.assertIn("Не заповнено Організація", r["error"])
+        self.assertIn("rolled_back", r)
+        r = view("1\tERROR\tкод\t\tBAS-TX код завершив транзакцію")
+        self.assertTrue(r["data_may_have_changed"])
+        self.assertNotIn("rolled_back", r)
+        self.assertFalse(view("")["success"])
 
     def test_query_hints(self):
         h = " ".join(b._query_hints("ВЫБРАТЬ 1 КАК Вид, 2 КАК ПО", "{(1, 26)}: Очікується ім`я\nВЫБРАТЬ 1 КАК Вид, 2 КАК <<?>>ПО"))
@@ -264,6 +426,50 @@ class Jobs(unittest.TestCase):
         self.assertEqual(v["missing_in_base"], ["CommonModules/М/Ext/Module.bsl"])
         self.assertIn("hint", r)
         self.assertNotIn("_verify", r)
+
+    def test_known_errors_only_is_success(self):
+        ops = ["/CheckModules", "-Server"]
+        self.plan = {"/CheckModules": [(101, "Ошибка А\nОшибка Б\n", 0)]}
+        self.assertEqual(self.start("check", ops, check={"ops": ops, "baseline": "save"})["state"], "done")
+        r = self.start("check", ops, check={"ops": ops, "baseline": "compare"})
+        self.assertEqual(r["state"], "done", r)
+        self.assertIn("нових помилок немає", r["result"])
+        self.assertNotIn("_compared", r)
+        self.plan = {"/CheckModules": [(101, "Ошибка А\nОшибка Б\nОшибка В\n", 0)]}
+        r = self.start("check", ops, check={"ops": ops, "baseline": "compare"})
+        self.assertEqual((r["state"], r["errors"]), ("error", ["Ошибка В"]))
+        self.plan = {"/CheckModules": [(-1, "Ошибка А\n", 0)]}  # платформа впала посередині — це не успіх
+        self.assertEqual(self.start("check", ops, check={"ops": ops, "baseline": "compare"})["state"], "error")
+
+    def test_wait_unlock_retries(self):
+        self.plan = {"/Load": [(1, "Помилка блокування інформаційної бази: already locked", 0), (0, "", 0)]}
+        self.assertEqual(self.start("load", ["/Load"], steps=[("load", ["/Load"])])["state"], "error")
+        self.plan = {"/Load": [(1, "already locked", 0), (0, "", 0)]}
+        with mock.patch.object(b, "_designer_cmd", self.fake_cmd), mock.patch.object(b.time, "sleep", lambda s: None):
+            job = b._designer_start("t", "load", {}, ["/Load"], self.logs, {"_wait_unlock": 1}, steps=[("load", ["/Load"])])
+            r = run(b._designer_wait(job, 60))
+        self.assertEqual(r["state"], "done", r)
+        self.assertNotIn("waiting_unlock", r)
+
+    def test_descriptor_erased_by_platform_is_restored(self):
+        out = TMP / f"dd-{time.time_ns()}"
+        t = out / "Reports" / "Х" / "Templates"
+        t.mkdir(parents=True)
+        (out / "Reports" / "Х.xml").write_text("<Template>Є</Template>", encoding="utf-8")
+        for n in ("Є", "Видалений"):
+            (t / f"{n}.xml").write_text(n, encoding="utf-8")
+        before = b._descriptors(out)
+        for p in t.glob("*.xml"):
+            p.unlink()
+        self.assertEqual(b._lost_descriptors(out, before), ["Reports/Х/Templates/Є.xml"])
+        self.base_files = {"Reports/Х/Templates/Є.xml": "свіжий"}
+        self.plan = {"/Dump": [(0, "", 0)], "/DumpConfigToFiles": [(0, "", 0)]}
+        with mock.patch.object(b, "_designer_cmd", self.fake_cmd):
+            job = b._designer_start("t", "dump", {}, ["/Dump"], self.logs, {"dir": str(out), "_descriptors": before})
+            r = run(b._designer_wait(job, 60))
+        self.assertEqual(r["restored"], ["Reports/Х/Templates/Є.xml"], r)
+        self.assertEqual((t / "Є.xml").read_text(encoding="utf-8-sig"), "свіжий")
+        self.assertFalse((t / "Видалений.xml").exists())
 
     def test_access_violation_is_retried_once(self):
         self.plan = {"/Dump": [(-1073741819, "", 0), (0, "ok", 0)]}  # 0xC0000005

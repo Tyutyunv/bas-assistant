@@ -66,7 +66,7 @@ def agents_md(v: dict) -> str:
     chk = v.get("checks") or {}
     bsl_cmd = bc.dev_tools(None).get("bsl_ls_cmd")
     checks = [n for k, n in (("bsl_ls", "BSL Language Server, зважати лише на нові зауваження відносно стану до правки"
-                              + (f": `{bsl_cmd}`" if bsl_cmd else " (не встановлено: Пульт → «Стан системи»)")),
+                              + (f": `{bsl_cmd}`" if bsl_cmd else " (не встановлено: Пульт → «Налаштування» → «Стан системи»)")),
                              ("syntax", "синтакс-контроль платформою: `designer_load(..., check=true)` або окремо `designer_check` (лише нові помилки відносно базового рівня, `baseline=\"save\"` до правок)"),
                              ("tests", "тести YaXUnit")) if chk.get(k)]
     info = v.get("info") or {}
@@ -345,7 +345,7 @@ def generate(cfg: dict, path: Path, reg: dict, bid: str, python: str, bridge: Pa
             written += w
             skipped += s
     if not tools["cc_skills"]:
-        skipped.append("скіли 1С (cc-1c-skills) не встановлено на компʼютері. Відкрийте Пульт → «Стан системи» і натисніть «Встановити»")
+        skipped.append("скіли 1С (cc-1c-skills) не встановлено на компʼютері. Відкрийте Пульт → «Налаштування» → «Стан системи» і натисніть «Встановити»")
 
     out["step"] = ".mcp.json і .v8-project.json"
     spec = bc.server_spec(python, bridge, path)

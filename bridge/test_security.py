@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TMP = Path(tempfile.mkdtemp(prefix="bas-sec-"))
 os.environ["BAS_ASSISTANT_HOME"] = str(TMP / "home")
@@ -485,6 +486,16 @@ class EnterpriseRun(unittest.TestCase):
         self.assertIn("error", run(b.post_test("tst", documents=["Реализация:не-uuid"], via="client")))
         self.assertIn("error", run(b.post_test("tst", via="client")))
 
+    def test_post_code_needs_full_access_and_checked_code(self):
+        self.base(run_epf="free", access="data", confirm="each")
+        self.assertIn("повним доступом", run(b.post_test("tst", code="Результат = 1;")).get("error", ""))
+        self.base(run_epf="free", access="data", confirm="none")
+        with mock.patch.object(b, "_forms_kind", lambda *a: "звичайні"):
+            self.assertIn("error", run(b.post_test("tst", code="ОтменитьТранзакцию();")))
+        with mock.patch.object(b, "_forms_kind", lambda *a: "керовані"):
+            self.assertIn("preview_code", run(b.post_test("tst", code="Результат = 1;")).get("error", ""))
+        self.assertEqual([j for j in b._jobs.values() if j["kind"] == "enterprise"], [])
+
     def test_post_test_com_needs_data_access(self):
         self.base(run_epf="free")  # access за замовчуванням read
         r = run(b.post_test("tst", documents=["Реализация:0a1b2c3d-0000-0000-0000-000000000001"], via="com"))
@@ -723,6 +734,28 @@ class Live(unittest.TestCase):
                      'ВызватьИсключение "У цій транзакції вже відбувалися помилки";')
         self.assertIn("справжня причина", r.get("event_log", ""), r)
         self.assertIn("перехопив код конфігурації", r.get("warning", ""))
+
+    def test_event_log_is_read_after_successful_preview(self):
+        r = run(b.preview_code("tst", 'ЗаписьЖурналаРегистрации("bas.test", УровеньЖурналаРегистрации.Ошибка, , , "тиха помилка");'))
+        self.assertTrue(r["success"], r)
+        self.assertIn("тиха помилка", r.get("event_log", ""), r)
+        r = run(b.preview_code("tst", "Результат = 1;"))  # помилка попереднього запуску сюди не потрапляє
+        self.assertNotIn("event_log", r)
+        self.assertEqual(r["data_written"], [])
+        self.assertTrue(r["read_only"], r)
+
+    def test_test_run(self):
+        r = run(b.preview_code("tst", SET % "x", test=True))
+        self.assertTrue(r["success"] and r["test"], r)
+        self.assertNotIn("change_id", r)
+        self.assertEqual(self.value(), "base")
+
+    def test_this_node_gets_a_fresh_connection(self):
+        run(b.preview_code("tst", "Результат = 1;", test=True))
+        self.assertIn("tst", b._connections)
+        r = run(b.preview_code("tst", 'А = "ЭтотУзел"; Результат = А;', test=True))
+        self.assertTrue(r["success"], r)
+        self.assertNotIn("tst", b._connections)
 
     def test_params(self):
         code = ('Результат = Параметры.Значение + " " + Параметры.Список.Количество() + " " '

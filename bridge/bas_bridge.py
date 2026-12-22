@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -397,7 +398,8 @@ def _base_info(base: str, db: dict) -> dict:
 
 def _remember_info(base: str, res: dict, forms: str = "") -> None:
     """Назва, версія конфігурації й платформа — у налаштування бази (з них пишеться AGENTS.md проєкту)."""
-    new = {k: res[k] for k in ("config", "synonym", "version", "platform", "compatibility") if res.get(k)}
+    new = {k: res[k] for k in ("config", "synonym", "version", "platform", "compatibility", "safe_mode")
+           if res.get(k)}
     if forms:
         new["forms"] = forms
     try:
@@ -535,7 +537,114 @@ def _query_hints(text: str, err: str) -> list[str]:
     return hints
 
 
+QUERY_TABLES = {
+    "справочник": "Справочники", "документ": "Документы", "регистрсведений": "РегистрыСведений",
+    "регистрнакопления": "РегистрыНакопления", "регистрбухгалтерии": "РегистрыБухгалтерии",
+    "регистррасчета": "РегистрыРасчета", "плансчетов": "ПланыСчетов", "перечисление": "Перечисления",
+    "планвидовхарактеристик": "ПланыВидовХарактеристик", "планвидоврасчета": "ПланыВидовРасчета",
+    "планобмена": "ПланыОбмена", "журналдокументов": "ЖурналыДокументов", "бизнеспроцесс": "БизнесПроцессы",
+    "задача": "Задачи", "константа": "Константы"}
+QUERY_AT = re.compile(r'(?:не найден\w*|не знайден\w*|не виявлен\w*|not found)\s*"([\w.]+)"', re.I)
+
+
+def _near(name: str, names: list[str], n: int = 5) -> list[str]:
+    """Найближчі імена: за схожістю, а також ті, що містять шукане або містяться в ньому."""
+    import difflib
+    low = {x.lower(): x for x in names}
+    key = name.lower()
+    found = difflib.get_close_matches(key, low, n=n, cutoff=0.6)
+    found += [x for x in low if len(key) > 3 and (key in x or (len(x) > 3 and x in key)) and x not in found]
+    return [low[x] for x in found[:n]]
+
+
+def _query_names_hint(base: str, db: dict, text: str, err: str) -> str:
+    """«Поле / таблицю не знайдено» → найближчі імена з бази. Імʼя 1С наводить у лапках."""
+    at = QUERY_AT.search(err)
+    if not at:
+        return ""
+    parts = at.group(1).strip(".").split(".")
+    c = _ctx(base, db)
+    if parts[0].lower() in QUERY_TABLES and len(parts) > 1:
+        coll = getattr(c.Метаданные, QUERY_TABLES[parts[0].lower()])
+        names = [str(o.Имя) for o in _items(coll)]
+        if parts[1].lower() not in (x.lower() for x in names):
+            near = _near(parts[1], names)
+            return f"таблиці {parts[0]}.{parts[1]} немає" + (f"; схожі: {', '.join(near)}" if near else "")
+        return ""
+    if len(parts) < 2:
+        return ""
+    alias = re.escape(parts[0])
+    m = re.search(rf"(?<![\w.])((?:\w+)\.(?:\w+)(?:\.\w+)?)\s*(?:\([^()]*(?:\([^()]*\)[^()]*)*\))?\s+(?:КАК|AS)\s+{alias}\b",
+                  text, re.I)
+    if not m or m.group(1).split(".")[0].lower() not in QUERY_TABLES:
+        return ""
+    table = m.group(1)
+    names = []
+    for tab in dict.fromkeys((table, ".".join(table.split(".")[:2]))):  # віртуальна таблиця може вимагати параметрів
+        try:
+            z = c.NewObject("Запрос")
+            z.Текст = f"ВЫБРАТЬ ПЕРВЫЕ 1 * ИЗ {tab} КАК Т ГДЕ ЛОЖЬ"
+            names = [str(col.Имя) for col in _items(z.Выполнить().Колонки)]
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    if not names or parts[1].lower() in (x.lower() for x in names):
+        return ""
+    near = _near(parts[1], names)
+    return f"у {table} немає поля {parts[1]}" + (f"; схожі: {', '.join(near)}" if near else
+                                                 f"; поля: {', '.join(names[:20])}" + ("…" if len(names) > 20 else ""))
+
+
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?)?$")
+
+
+REF_NAME = re.compile(r"^\w+\.\w+(\.\w+)?$")
+REF_UUID = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+REF_KINDS = {"справочник": "Справочники", "документ": "Документы", "перечисление": "Перечисления",
+             "планвидовхарактеристик": "ПланыВидовХарактеристик", "плансчетов": "ПланыСчетов",
+             "планвидоврасчета": "ПланыВидовРасчета", "планобмена": "ПланыОбмена",
+             "бизнеспроцесс": "БизнесПроцессы", "задача": "Задачи"}
+
+
+def _is_ref(v) -> bool:
+    return isinstance(v, dict) and "$ref" in v
+
+
+def _check_ref(v: dict) -> None:
+    name, uid = str(v.get("$ref") or ""), v.get("uuid")
+    if set(v) - {"$ref", "uuid"} or not REF_NAME.match(name) or (uid is not None and not REF_UUID.match(str(uid))) \
+            or name.count(".") != (1 if uid is not None else 2):
+        raise BridgeError('посилання в params: {"$ref": "ПланСчетов.Хозрасчетный.Товары"} (предвизначене значення чи '
+                          'значення переліку) або {"$ref": "Справочник.Контрагенты", "uuid": "…"}')
+
+
+def _ref(c, v: dict):
+    """{"$ref": "Вид.Обʼєкт.Імʼя"} → предвизначене значення; {"$ref": "Вид.Обʼєкт", "uuid": …} → посилання."""
+    _check_ref(v)
+    name = v["$ref"]
+    if v.get("uuid") is None:
+        try:
+            return c.ПредопределенноеЗначение(name)
+        except Exception as e:  # noqa: BLE001
+            raise BridgeError(f"немає предвизначеного значення {name}: {str(e)[:300]}") from None
+    kind, obj = name.split(".")
+    coll = REF_KINDS.get(kind.lower())
+    if not coll:
+        raise BridgeError(f"посилання за uuid для виду «{kind}» не підтримується. Види: Справочник, Документ, "
+                          "ПланСчетов, ПланВидовХарактеристик тощо")
+    manager = getattr(getattr(c, coll), obj)
+    return manager.ПолучитьСсылку(c.NewObject("УникальныйИдентификатор", str(v["uuid"])))
+
+
+def _query_param(c, v):
+    if _is_ref(v):
+        return _ref(c, v)
+    if isinstance(v, list):
+        a = c.NewObject("Массив")
+        for x in v:
+            a.Добавить(_query_param(c, x))
+        return a
+    return _param(c, v)
 
 
 def _param(c, v):
@@ -551,7 +660,7 @@ def _query(base: str, db: dict, text: str, params: dict, limit: int, cell: int) 
     z = c.NewObject("Запрос")
     z.Текст = text
     for k, v in (params or {}).items():
-        z.УстановитьПараметр(k, _param(c, v))
+        z.УстановитьПараметр(k, _query_param(c, v))
     t = time.time()
     res = z.Выполнить()
     cols = [col.Имя for col in _items(res.Колонки)]
@@ -603,6 +712,60 @@ def _exec_epf(base: str, db: dict):
     return _executors[base]
 
 
+def _external(base: str, db: dict, f: Path, sha: str):
+    """Зовнішня обробка чи звіт як обʼєкт зʼєднання. Файл — саме той, що перевірено (хеш). Безпечний режим вмикає
+    обробка-виконавець рівнем вище."""
+    c = _ctx(base, db)
+    if bc.file_sha256(f) != sha:
+        raise BridgeError(f"файл {f.name} змінився після перевірки. Повторіть виклик")
+    manager = c.ВнешниеОтчеты if f.suffix.lower() == ".erf" else c.ВнешниеОбработки
+    try:  # через сховище: змінений файл підключається заново, а не береться з памʼяті зʼєднання
+        addr = c.ПоместитьВоВременноеХранилище(c.NewObject("ДвоичныеДанные", str(f)))
+        protection = c.NewObject("ОписаниеЗащитыОтОпасныхДействий")
+        protection.ПредупреждатьОбОпасныхДействиях = False
+        return manager.Создать(manager.Подключить(addr, "", False, protection), False)
+    except Exception as e:  # noqa: BLE001
+        first = str(e)
+    try:
+        return manager.Создать(str(f), False)
+    except Exception as e:  # noqa: BLE001
+        raise BridgeError(f"не вдалося підключити {f.name}: {first} | {e}") from None
+
+
+def _with_params_file(base: str, params: dict | None, params_file: str) -> dict | None:
+    """Параметри з JSON-файлу проєкту чи каталогу обміну: великі дані не треба переписувати в чат. Ключі з params
+    мають перевагу. Файл, що не є JSON, приходить цілим рядком як Параметры.Текст."""
+    if not params_file:
+        return params
+    v = _view_of(base)
+    roots = [Path(os.path.realpath(x)) for x in (v.get("project_dir"), v.get("exchange_dir")) if x]
+    p = Path(params_file)
+    options = [p] if p.is_absolute() else [r / p for r in roots]
+    real = next((r for r in (Path(os.path.realpath(o)) for o in options)
+                 if r.is_file() and any(r.is_relative_to(x) for x in roots)), None)
+    if real is None:
+        raise BridgeError(f"params_file: немає файлу {params_file} у робочій папці проєкту чи в каталозі обміну "
+                          f"({', '.join(map(str, roots)) or 'їх не задано'})")
+    if real.stat().st_size > 4 * PARAMS_LIMIT:
+        raise BridgeError("params_file завеликий")
+    text = real.read_text(encoding="utf-8-sig")
+    if real.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+        except ValueError as e:
+            raise BridgeError(f"params_file: це не JSON: {e}") from None
+        if not isinstance(data, dict):
+            raise BridgeError("params_file: у JSON має бути обʼєкт {Имя: значение}")
+    else:
+        data = {"Текст": text}
+    return {**data, **(params or {})}
+
+
+def _view_of(base: str) -> dict:
+    cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+    return bc.base_view(cfg, bc.load_registry(cfg, path), resolve_base(base))
+
+
 def check_params(params: dict | None) -> dict:
     """Параметри для коду: JSON-обʼєкт з іменами-ідентифікаторами 1С. Повертає їх як є (або {})."""
     if not params:
@@ -613,7 +776,9 @@ def check_params(params: dict | None) -> dict:
     def walk(v, depth):
         if depth > 20:
             raise BridgeError("params: завелика вкладеність")
-        if isinstance(v, dict):
+        if _is_ref(v):
+            _check_ref(v)
+        elif isinstance(v, dict):
             for k, x in v.items():
                 if not str(k).isidentifier():
                     raise BridgeError(f"params: «{k}» не підходить як імʼя ключа Структуры 1С")
@@ -631,6 +796,8 @@ def check_params(params: dict | None) -> dict:
 
 def _to_1c(c, v):
     """JSON → значення 1С: обʼєкт → Структура, список → Массив, рядок ISO-дати → Дата, null → Неопределено."""
+    if _is_ref(v):
+        return _ref(c, v)
     if isinstance(v, dict):
         s = c.NewObject("Структура")
         for k, x in v.items():
@@ -653,9 +820,28 @@ def _shown_code(code: str, params: dict) -> str:
         "\n".join("// " + ln for ln in text.splitlines())
 
 
-def _exec(base: str, db: dict, code: str, dry: bool, params: dict | None = None, safe: bool = True) -> dict:
+POST_FAILED = re.compile(r"не (вдалося|удалось) (провести|записати|записать)|failed to (post|write)", re.I)
+DATA_EVENTS = {"New": "створено", "Update": "змінено", "Delete": "вилучено", "Post": "проведено",
+               "Unpost": "скасовано проведення"}
+
+
+def _written(text: str) -> list[str]:
+    """Зміни даних із журналу реєстрації: «New|Справочник.Х|2» → «Справочник.Х: створено 2»."""
+    out = []
+    for ln in text.splitlines():
+        event, _, rest = ln.partition("|")
+        meta, _, n = rest.rpartition("|")
+        out.append(f"{meta or '(без обʼєкта)'}: {DATA_EVENTS.get(event, event)} {n}")
+    return sorted(out)[:50]
+
+
+def _exec(base: str, db: dict, code: str, dry: bool, params: dict | None = None, safe: bool = True,
+          ext: dict | None = None) -> dict:
     epf = _exec_epf(base, db)
-    if not safe:
+    if ext:
+        ans = epf.ВыполнитьКод(code, dry, _to_1c(_connections[base], params or {}), not safe,
+                               _external(base, db, Path(ext["path"]), ext["sha256"]))
+    elif not safe:
         ans = epf.ВыполнитьКод(code, dry, _to_1c(_connections[base], params or {}), True)
     elif params:
         ans = epf.ВыполнитьКод(code, dry, _to_1c(_connections[base], params))
@@ -666,6 +852,8 @@ def _exec(base: str, db: dict, code: str, dry: bool, params: dict | None = None,
     log = str(getattr(ans, "ЖурналОшибок", "") or "")
     if log:
         res["event_log"] = log[:4000]
+    if dry and bool(getattr(ans, "ЖурналПрочитан", False)):  # None/немає ключа — журнал недоступний, факту не знаємо
+        res["data_written"] = _written(str(getattr(ans, "Записано", "") or ""))
     warnings = []
     if ans.ТранзакцияНарушена:
         res["data_may_have_changed"] = True
@@ -674,19 +862,50 @@ def _exec(base: str, db: dict, code: str, dry: bool, params: dict | None = None,
     if not safe:
         res["safe_mode_off"] = "на прохання агента (повний доступ): код конфігурації міг писати файли"
     elif not res["safe_mode"] and base not in _safe_mode_warned:
+        _remember_info(base, {"safe_mode": "не вмикається"})
         _safe_mode_warned.add(base)  # повторювати в кожній відповіді не треба: safe_mode = false видно й так
         warnings.append("Безпечний режим платформи не ввімкнувся (так буває із серверними базами): файли, COM і мережу "
                         "обмежує лише перевірка коду. Повідомте про це користувача один раз.")
     if re.search(r"уже происходили ошибки|вже відбувал\w* помилки|already (been )?errors", res["error"], re.I):
         warnings.append("Справжню помилку перехопив код конфігурації. Дивіться причини в error і event_log. "
                         "Якщо код конфігурації сам керує транзакціями або перевіряє ТранзакцияАктивна(), через Міст його "
-                        "не виконати: попросіть користувача зробити цю дію в 1С.")
+                        "не виконати: попросіть користувача зробити цю дію в 1С."
+                        + ("" if res.get("event_log") else " Якщо виняток ловить ваш код (Попытка), приберіть Попытка й "
+                           "повторний запис: тоді error покаже першу помилку."))
+    if (POST_FAILED.search(res["error"] + "\n" + res["result"]) and not res["messages"].strip()
+            and not res.get("event_log")):
+        warnings.append("Причини відмови немає в повідомленнях. Типові конфігурації зі звичайними формами не виводять "
+                        "їх у зовнішньому зʼєднанні (#Если НЕ ВнешнееСоединение), тому Міст їх не бачить. Для документа, "
+                        "який уже є в базі, причину покаже post_test (проводить у клієнті 1С). Для нового — "
+                        "post_test(base, code=…, params=…) з цим самим кодом: він виконає його в клієнті 1С і теж відкотить.")
     if "безпечн" in res["error"].lower() or "безопасн" in res["error"].lower():
         warnings.append("Дію заборонив безпечний режим. Якщо її виконує код самої конфігурації, "
                         "таку зміну треба робити вручну в 1С.")
     if warnings:
         res["warning"] = " ".join(warnings)
     return res
+
+
+# Платформа тримає посилання ЭтотУзел() у зʼєднанні. Траплялося, що після відкату першого звернення до нового плану
+# обміну воно вказувало на вузол, якого немає: ПолучитьОбъект() = Неопределено, допомагало лише нове зʼєднання.
+THIS_NODE = re.compile(r"\b(ЭтотУзел|ThisNode)\b", re.I)
+
+
+def _preview_exec(base: str, db: dict, code: str, params: dict, safe: bool, ext: dict | None = None) -> dict:
+    try:
+        return _exec(base, db, code, True, params, safe, ext)
+    finally:
+        if THIS_NODE.search(code):
+            _disconnect(base)
+
+
+def _external_file(base: str, db: dict, name: str) -> dict:
+    """Зовнішня обробка чи звіт для коду агента: лише з папки epf проєкту і лише за повного доступу."""
+    if not _full_access(db):
+        raise BridgeError(f"код зовнішніх обробок і звітів Міст не перевіряє, тож їх дозволено лише для копій з повним "
+                          f"доступом (access=data, confirm=none, run_epf=free). Для '{base}' його вмикає людина в Пульті")
+    f, rel = _epf_file(_view_of(base), name, (".epf", ".erf"))
+    return {"path": str(f), "epf": rel, "sha256": bc.file_sha256(f)}
 
 
 def _full_access(db: dict) -> bool:
@@ -716,7 +935,9 @@ def _apply_exec(base: str, p: dict) -> dict:
     if not p.get("safe", True) and not _full_access(db):
         raise BridgeError("для бази вже немає повного доступу, тому без безпечного режиму нічого не застосовано. "
                           "Повторіть preview_code")
-    return _exec(base, db, p["code"], False, p.get("params"), p.get("safe", True))
+    if p.get("epf") and not _full_access(db):
+        raise BridgeError("для бази вже немає повного доступу, тому зовнішню обробку не виконано. Повторіть preview_code")
+    return _exec(base, db, p["code"], False, p.get("params"), p.get("safe", True), p.get("epf"))
 
 
 def _ask_code_approval(base: str, change_id: str, p: dict) -> tuple[str, bool]:
@@ -806,7 +1027,8 @@ async def describe_object(base: str, full_name: str, attribute: str = "", full_t
 @mcp.tool()
 async def run_query(base: str, text: str, params: dict | None = None, limit: int = 0) -> dict:
     """Виконати запит мовою запитів 1С (лише читання) і повернути таблицю.
-    params: параметри запиту {Имя: значение} (рядки, числа, дати ISO). limit: максимум рядків
+    params: параметри запиту {Имя: значение}: рядки, числа, дати ISO, списки для «В (&Список)», посилання
+    {"$ref": "ПланСчетов.Хозрасчетный.Товары"} або {"$ref": "Справочник.Контрагенты", "uuid": "…"}. limit: максимум рядків
     (за замовчуванням із конфігу). Можна пакетний запит з тимчасовими таблицями (ПОМЕСТИТЬ / УНИЧТОЖИТЬ):
     вони живуть лише в межах цього запиту; повертається результат останнього запиту пакета."""
     try:
@@ -819,19 +1041,26 @@ async def run_query(base: str, text: str, params: dict | None = None, limit: int
         audit({"tool": "run_query", "base": base, "query": text, "error": str(e)})
         res = _err(e)
         hints = _query_hints(text, str(e))
+        try:
+            names = await _run(_query_names_hint, base, db, text, str(e))
+            hints = ([names] if names else []) + hints
+        except Exception:  # noqa: BLE001 — підказка не повинна ховати саму помилку
+            pass
         if hints:
             res["hint"] = "Можлива причина: " + "; ".join(hints)
         return res
 
 
-# виклики, після яких дані можуть змінитися; без них код лише читає, і apply_code не потрібен
+# виклики, після яких дані можуть змінитися. Самого тексту замало: запис буває всередині процедур конфігурації,
+# тому «лише читає» кажемо, тільки коли й журнал реєстрації не показав змін (data_written = [])
 WRITE_OPS = re.compile(r"\.\s*(Записать|Удалить|УстановитьПометкуУдаления|ОтменитьПроведение|Провести|Заблокировать"
                        r"|Write|Delete|SetDeletionMark|UndoPosting|Lock)\s*\(|\bУстановить\s*\(|\.Set\s*\(|"
-                       r"ОбменДанными|DataExchange|\bВыполнитьОбмен|Константы\.\w+\.Установить", re.I)
+                       r"\.\s*(Сохранить|Save)\s*\(|ОбменДанными|DataExchange|\bВыполнитьОбмен|Константы\.\w+\.Установить", re.I)
 
 
 @mcp.tool()
-async def preview_code(base: str, code: str, params: dict | None = None, safe_mode: bool = True) -> dict:
+async def preview_code(base: str, code: str, params: dict | None = None, safe_mode: bool = True,
+                       test: bool = False, params_file: str = "", epf: str = "") -> dict:
     """ПРОБНИЙ запуск коду 1С, що змінює дані (лише для баз з access = "data").
     Код виконується в транзакції, яку Міст потім відкочує, і в безпечному режимі платформи. Видно результат
     (змінна `Результат`), помилки й повідомлення (`Сообщить`). Повної гарантії немає: код самої конфігурації,
@@ -840,12 +1069,20 @@ async def preview_code(base: str, code: str, params: dict | None = None, safe_mo
     Повертає change_id і confirm бази. confirm = "each" (за замовчуванням): викличте apply_code, і зміну
     схвалюватиме людина в Пульті. confirm = "none" (власник дозволив заздалегідь): якщо пробний запуск робить саме те,
     що треба, одразу викличте apply_code і коротко повідомте про зміну.
+    test=true — лише перевірка (тестові дані, проба логіки): change_id не видається, застосувати запуск неможливо.
+    data_written — що код справді записав під час проби (з журналу реєстрації, також через процедури конфігурації);
+    немає цього поля — журнал недоступний, і чи були зміни, невідомо.
     params: дані для коду {Имя: значение}; код бачить їх як змінну Параметры (обʼєкт → Структура, список → Массив,
-    рядок ISO-дати → Дата). Передавайте дані тут, а не вписуйте їх у текст коду: так дешевше й видно людині.
+    рядок ISO-дати → Дата, {"$ref": "Справочник.Х.Предвизначене"} або {"$ref": "Справочник.Х", "uuid": "…"} →
+    посилання). params_file: великі дані з файлу в проєкті чи каталозі обміну (JSON-обʼєкт, а інший файл приходить
+    цілим рядком у Параметры.Текст). Передавайте дані тут, а не вписуйте їх у текст коду: так дешевше й видно людині.
     Заборонено: керування транзакціями, файли (зокрема ОткрытьФайл), COM, мережа, запуск програм, фонові завдання,
     безпечний і привілейований режими, Выполнить/Вычислить, Новый("Тип"). ЗаписьXML/ЗаписьJSON у рядок дозволено.
     Транзакцію відкриває й завершує Міст. Якщо помилка — дивіться error (з причинами) і event_log
     (помилки цього сеансу з журналу реєстрації).
+    epf — зовнішня обробка з <project_dir>\\epf: код бачить її обʼєкт як змінну Обработка й може викликати експортні
+    функції модуля обʼєкта (Результат = Обработка.Розібрати(Параметры.Текст)). Транзакція, відкат і безпечний режим ті
+    самі. Код самої обробки Міст не перевіряє, тому лише для копій з повним доступом.
     safe_mode=false — без безпечного режиму платформи, лише для копій з повним доступом (access=data, confirm=none,
     run_epf=free). Потрібно, коли код САМОЇ конфігурації пише тимчасові файли (напр. завантаження правил обміну БСП)
     і падає з «Встановлений безпечний режим». Ваш код перевіряється так само, транзакція так само відкочується,
@@ -854,7 +1091,7 @@ async def preview_code(base: str, code: str, params: dict | None = None, safe_mo
         _, db = allowed_base(base, "data")
         if not safe_mode and not _full_access(db):
             raise BridgeError(f"safe_mode=false дозволено лише для копій з повним доступом (access=data, confirm=none, "
-                              f"run_epf=free). Для '{base}' його вмикає людина в Пульті: «Повний доступ без підтверджень»")
+                              f"run_epf=free). Для '{base}' його вмикає людина в Пульті: «Без запитань»")
         try:
             code = guard.normalize_code(code)
         except ValueError as e:
@@ -862,33 +1099,48 @@ async def preview_code(base: str, code: str, params: dict | None = None, safe_mo
         bad = guard.check_code(code)
         if bad:
             raise BridgeError(guard.explain(bad))
-        params = check_params(params)
-        res = await _run(_exec, base, db, code, True, params, safe_mode)
+        params = check_params(_with_params_file(base, params, params_file))
+        ext = await asyncio.to_thread(_external_file, base, db, epf) if epf else None
+        res = await _run(_preview_exec, base, db, code, params, safe_mode, ext)
+        if ext:
+            res["epf"] = {k: ext[k] for k in ("epf", "sha256")}
         cid = ""
-        read_only = res["success"] and not WRITE_OPS.search(code) and not res.get("data_may_have_changed")
-        if res["success"]:
+        read_only = (res["success"] and not WRITE_OPS.search(code) and not res.get("data_may_have_changed")
+                     and res.get("data_written") == [])
+        if read_only:
+            res["read_only"] = True
+        if test:
+            res["test"] = True
+            if res["success"]:
+                res["next"] = ("Це була лише перевірка: зміни відкочено, застосувати їх не можна. Для справжньої зміни "
+                               "викличте preview_code без test і зі справжніми даними.")
+        elif res["success"]:
             now = time.time()
             for k in [k for k, v in _pending.items() if now > v["expires"]]:
                 _pending.pop(k, None)
             cid = uuid.uuid4().hex[:12]  # новий для кожного запуску: старе схвалення не підійде
             shown = _shown_code(code, params) + ("" if safe_mode else "\n// ── Без безпечного режиму платформи ──")
-            _pending[cid] = {"base": base, "code": code, "params": params, "shown": shown, "safe": safe_mode,
+            if ext:
+                shown += f"\n// ── Обработка = {ext['epf']} (SHA-256 {ext['sha256']}) ──"
+            _pending[cid] = {"base": base, "code": code, "params": params, "shown": shown, "safe": safe_mode, "epf": ext,
                              "expires": now + PENDING_TTL, "fp": _fingerprint(db),
                              "preview": {"result": res["result"][:4000], "messages": res["messages"][:4000],
                                          "safe_mode": res["safe_mode"]}}
             res["change_id"] = cid
             res["confirm"] = db.get("confirm", "each")
-            res["next"] = ("Викличте apply_code(base, change_id): підтвердження користувача не потрібне (confirm=none)"
+            res["next"] = ("Якщо це потрібна зміна, викличте apply_code(base, change_id): підтвердження користувача не "
+                           "потрібне (confirm=none). Якщо це була лише перевірка чи тестові дані, apply_code НЕ викликайте; "
+                           "для таких запусків є test=true"
                            if res["confirm"] == "none" else
                            "Коротко поясніть користувачу зміну й викличте apply_code(base, change_id): "
                            "Міст покаже код у Пульті й дочекається рішення людини.")
             if read_only:
-                res["read_only"] = True
-                res["next"] = ("Схоже, код лише читає дані (немає Записать / Удалить / Провести тощо): результат уже "
-                               "тут, apply_code НЕ викликайте. Лише якщо код мав змінити дані через процедури "
-                               "конфігурації — apply_code(base, change_id).")
+                res["next"] = "Код лише читає дані (журнал реєстрації змін не показав): apply_code не викликайте."
+            elif "data_written" not in res and not WRITE_OPS.search(code):
+                res["next"] += (". Чи змінює код дані, невідомо: журнал реєстрації недоступний, а запис може бути "
+                                "всередині процедур конфігурації")
         audit({"tool": "preview_code", "base": base, "change_id": cid, "code": _shown_code(code, params)[:20000],
-               "safe_mode": safe_mode, "success": res["success"],
+               "safe_mode": safe_mode, "test": test, "data_written": res.get("data_written"), "success": res["success"],
                "error": res["error"], "warning": res.get("warning", "")})
         return res
     except Exception as e:  # noqa: BLE001
@@ -942,6 +1194,103 @@ async def apply_code(base: str, change_id: str, wait: int = 100) -> dict:
         return _err(e)
 
 
+REPORT_OPS = {"=": "Равно", "<>": "НеРавно", ">": "Больше", ">=": "БольшеИлиРавно", "<": "Меньше", "<=": "МеньшеИлиРавно",
+              "in": "ВСписке", "not in": "НеВСписке", "in hierarchy": "ВИерархии", "contains": "Содержит",
+              "filled": "Заполнено", "not filled": "НеЗаполнено"}
+
+
+def _report_filters(filters: list[dict] | None) -> list[dict]:
+    out = []
+    for f in filters or []:
+        if not isinstance(f, dict) or not f.get("field"):
+            raise BridgeError('filters: [{"field": "Контрагент", "op": "=", "value": …, "as": "auto"}]')
+        extra = set(f) - {"field", "op", "value", "as"}
+        op = f.get("op", "in" if isinstance(f.get("value"), list) else "=")
+        kind = REPORT_OPS.get(str(op).lower(), op if op in REPORT_OPS.values() else "")
+        to = f.get("as", "auto")
+        if extra or not kind or to not in ("auto", "user", "fixed", "settings"):
+            raise BridgeError(f"filters: не розумію {f}. op: {', '.join(REPORT_OPS)}; as: auto | user | fixed | settings")
+        out.append({"Поле": str(f["field"]), "Вид": kind, "Значение": f.get("value"), "Куда": to})
+    return out
+
+
+def _clip(s: str, n: int) -> str:
+    return s if len(s) <= n else f"{s[:n]}… (ще {len(s) - n} символів)"
+
+
+def _report(base: str, db: dict, name: str, ext: dict | None, task: dict) -> dict:
+    epf = _exec_epf(base, db)
+    c = _connections[base]
+    if ext:
+        obj = _external(base, db, Path(ext["path"]), ext["sha256"])
+    else:
+        md = c.Метаданные.Отчеты.Найти(name)
+        if md is None:
+            names = [md.Имя for md in _items(c.Метаданные.Отчеты)]
+            near = _near(name, names)
+            raise BridgeError(f"немає звіту «{name}»" + (f". Схожі: {', '.join(near)}" if near else ""))
+        obj = getattr(c.Отчеты, name).Создать()
+    ans = epf.СформироватьОтчет(obj, _to_1c(c, task))
+    lines = lambda s: [ln for ln in str(s or "").replace("\r", "").split("\n") if ln]  # noqa: E731
+    res = {"success": not ans.Ошибка, "variant": str(ans.Вариант or ""),
+           "variants": [ln.replace("|", ": ", 1) for ln in lines(ans.Варианты)]}
+    if ans.Ошибка:
+        res["error"] = str(ans.Ошибка)
+    else:
+        res.update(rows=int(ans.Строк), columns=int(ans.Колонок), settings=lines(ans.Настройки),
+                   head=[_clip(ln, 400) for ln in lines(ans.Начало)], tail=[_clip(ln, 400) for ln in lines(ans.Конец)])
+        if ans.Файл:
+            res["html"] = str(ans.Файл)
+        if not ans.Строк:
+            res["note"] = "звіт порожній: перевірте період і відбори"
+    if str(ans.Сообщения or "").strip():
+        res["messages"] = str(ans.Сообщения).strip()[:4000]
+    if ans.ТранзакцияНарушена:
+        res["data_may_have_changed"] = True
+        res["warning"] = "Код звіту завершив транзакцію зсередини: дані могли змінитися. Негайно повідомте користувача."
+    return res
+
+
+@mcp.tool()
+async def report_run(base: str, report: str, variant: str = "", params: dict | None = None,
+                     filters: list[dict] | None = None, rows: int = 30, html: bool = False) -> dict:
+    """Сформувати звіт на СКД через COM і повернути його текст: перевірка звіту без екрана (access = "data").
+    report: імʼя звіту конфігурації ("ОборотноСальдоваяВедомость") або файл .erf з <project_dir>\\epf (для файлу
+    потрібен повний доступ). variant: імʼя чи назва варіанта (порожньо — перший). params: {імʼя параметра СКД:
+    значення}; період — {"ДатаНачала": "2026-01-01", "ДатаОкончания": "2026-01-31T23:59:59"}; посилання — {"$ref": …},
+    як у run_query. filters: [{"field": "Контрагент", "op": "=", "value": …, "as": "auto"}]; op: = <> > >= < <= in,
+    not in, in hierarchy, contains, filled, not filled. as: user — у користувацькі налаштування варіанта, fixed — у
+    фіксовані (так БСП передає «Отбор» з параметрів форми), settings — у налаштування варіанта, auto — user, якщо
+    такий відбір у варіанті є, інакше settings. Поведінка user і fixed у звітах БСП різна: перевіряйте обидві.
+    Відповідь: rows, columns, head — перші rows рядків "номер<Tab>комірка | комірка", tail — останні 10 (підсумки),
+    settings — що куди встановлено, html=true — ще й файл у каталозі обміну. Усе в транзакції, яку відкочено.
+    Код форми звіту тут не виконується: якщо він міняє налаштування, перевіряйте form_check."""
+    try:
+        _, db = allowed_base(base, "data")
+        ext = await asyncio.to_thread(_external_file, base, db, report) if report.lower().endswith(".erf") else None
+        name = re.sub(r"^(Отчет|Report)\.", "", report.strip())
+        if not ext and not name.isidentifier():
+            raise BridgeError("report: імʼя звіту конфігурації або файл .erf")
+        out = ""
+        if html:
+            if not db.get("exchange_dir"):
+                raise BridgeError("html: для бази не задано каталог обміну (exchange_dir), його задає людина в Пульті")
+            Path(db["exchange_dir"]).mkdir(parents=True, exist_ok=True)
+            out = str(Path(db["exchange_dir"]) / f"report-{Path(name).stem}-{_stamp()}.html")
+        task = {"Вариант": variant, "Параметры": check_params(params), "Отборы": _report_filters(filters),
+                "Строк": max(1, min(int(rows), 500)), "Конец": 10, "Файл": out}
+        check_params({"Отборы": task["Отборы"]})
+        started = time.monotonic()
+        res = await _run(_report, base, db, name, ext, task)
+        res["seconds"] = round(time.monotonic() - started, 1)
+        audit({"tool": "report_run", "base": base, "report": report, "variant": res["variant"], "params": params,
+               "filters": filters, "success": res["success"], "error": res.get("error", "")})
+        return res
+    except Exception as e:  # noqa: BLE001
+        audit({"tool": "report_run", "base": base, "report": report, "error": str(e)})
+        return _err(e)
+
+
 CONFIG_ACCESS_TEXT = {
     "none": "конфігурацію не чіпати (лише дані)",
     "read": "лише вивантажувати й аналізувати конфігурацію; файли не змінювати",
@@ -975,6 +1324,9 @@ async def project_info(base: str) -> dict:
             "allowed": "enterprise_run: обробки з <project_dir>\\epf; людина підтверджує лише нову або змінену обробку",
             "free": "enterprise_run: будь-яка обробка з <project_dir>\\epf запускається без підтверджень",
         }.get(v.get("run_epf") or "off", "")
+        if (v.get("info") or {}).get("safe_mode"):
+            res["safe_mode_note"] = ("Безпечний режим платформи в цій базі через COM не вмикається (так буває із "
+                                     "серверними): код preview_code обмежує лише перевірка тексту й відкат транзакції.")
         res["approach_meaning"] = APPROACH_TEXT.get(v["approach"], "")
         res["platform_bin"] = db.get("v8path", "")
         res["xml_dump"] = str(Path(v["project_dir"]) / "src" / "cf") if v["project_dir"] else ""
@@ -994,7 +1346,7 @@ async def project_info(base: str) -> dict:
         res["dev_tools"] = {**tools, "hint": (
             "Перевірка коду BSL LS: bsl_ls_cmd (або MCP bsl-language-server, якщо підключено). "
             "Скіли 1С (meta-*, form-*, cfe-*, epf-*, skd-*) зʼявляться в робочій папці після settings_project_files."
-            + (f" Бракує: {', '.join(tools['missing'])}. Попросіть користувача відкрити Пульт → «Стан системи» і натиснути «Встановити» або «Завантажити»."
+            + (f" Бракує: {', '.join(tools['missing'])}. Попросіть користувача відкрити Пульт → «Налаштування» → «Стан системи» і натиснути «Встановити» або «Завантажити»."
                if tools["missing"] else ""))}
         if v.get("project_dir_auto"):
             res["hint"] = ("Робоча папка за замовчуванням лежить у каталозі даних асистента. Інше місце: "
@@ -1369,6 +1721,7 @@ def _summarize_check(job: dict, text: str, ok: bool, baseline: str, bfile: Path,
                 known[k] -= 1
             else:
                 new.append(e)
+        job["_compared"] = True
         job["baseline"] = f"порівняно з базовим рівнем: нових {len(new)}, відомих раніше {len(entries) - len(new)}"
     limit = max(0, int(limit))
     job["errors"] = [e[:500] for e in new[:limit]]
@@ -1387,6 +1740,25 @@ LOCK_RX = re.compile(r"монопольн|заблокирован|заблок�
                      r"lock(ed)? (the )?(infobase|database)", re.I)
 
 
+def _launcher_names(db: dict) -> list[str]:
+    """Назви цієї бази у списку баз 1С: вікно, запущене зі списку, має в командному рядку /IBName"назва", а не шлях."""
+    f = Path(os.environ.get("APPDATA", "")) / "1C" / "1CEStart" / "ibases.v8i"
+    try:
+        text = f.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return []
+    path, server, ref = (_norm_path(db.get(k) or "") for k in ("path", "server", "ref"))
+    names, name = [], ""
+    for ln in text.splitlines():
+        if ln.startswith("[") and ln.rstrip().endswith("]"):
+            name = ln.strip()[1:-1]
+        elif ln.lower().startswith("connect="):
+            conn = {k.lower(): _norm_path(x) for k, x in re.findall(r'(\w+)="([^"]*)"', ln)}
+            if (path and conn.get("file") == path) or (ref and conn.get("ref") == ref and conn.get("srvr") == server):
+                names.append(name)
+    return names
+
+
 def _holders(db: dict) -> list[dict]:
     """Процеси 1С на цьому компʼютері, відкриті з цією базою (за командним рядком): хто її тримає."""
     try:
@@ -1397,15 +1769,19 @@ def _holders(db: dict) -> list[dict]:
     except Exception:  # noqa: BLE001
         return []
     keys = [_norm_path(x) for x in (db.get("path"), db.get("ref")) if x]
+    names = {n.lower() for n in _launcher_names(db)}
     out = []
     for p in procs:
         cmd = str(p.CommandLine or "")
         low = _norm_path(cmd)
-        if keys and not any(k and k in low for k in keys):
+        ib = re.search(r'/IBName\s*"?([^"]*)"?', cmd, re.I)
+        by_name = bool(ib and ib.group(1).strip().lower() in names)
+        unsure = not cmd  # чужий сеанс Windows або запуск від адміністратора: командного рядка не видно
+        if keys and not by_name and not unsure and not any(k and k in low for k in keys):
             continue
         out.append({"pid": int(p.ProcessId), "program": str(p.Name),
                     "mode": "Конфігуратор" if re.search(r"\bDESIGNER\b|\bCONFIG\b", cmd, re.I) else "клієнт 1С",
-                    "started": str(p.CreationDate or "")[:14],
+                    "started": str(p.CreationDate or "")[:14], **({"unsure": True} if unsure else {}),
                     "by_bridge": any(j.get("_pid") == int(p.ProcessId) for j in _jobs.values())})
     return out[:20]
 
@@ -1415,10 +1791,15 @@ def _lock_hint(job: dict, db: dict, text: str) -> None:
         return
     held = _holders(db)
     job["holders"] = held
-    who = ", ".join(f"{h['mode']} (PID {h['pid']})" for h in held) or "процесів 1С з цією базою на цьому компʼютері " \
-          "не знайдено: її тримає інший компʼютер, сеанс на сервері або фонове завдання"
-    job["hint"] = (f"База зайнята: {who}. Попросіть користувача закрити ці вікна 1С (зберігши роботу) і повторіть "
-                   "виклик. Міст чужі процеси не закриває.")
+    job["hint"] = (f"База зайнята: {_held_text(held)}. Попросіть користувача закрити ці вікна 1С (зберігши роботу) і "
+                   "повторіть виклик; з wait_unlock=<хвилин> Міст сам чекатиме, доки базу звільнять. Міст чужі процеси "
+                   "не закриває.")
+
+
+def _held_text(held: list[dict]) -> str:
+    return ", ".join(f"{h['mode']} (PID {h['pid']})" + (" — не певно, що саме ця база" if h.get("unsure") else "")
+                     for h in held) or ("процесів 1С з цією базою на цьому компʼютері не знайдено: її тримає інший "
+                                        "компʼютер, сеанс на сервері або фонове завдання")
 
 
 def _ensure_idle(base: str) -> None:
@@ -1534,8 +1915,10 @@ def _norm(text: str, xml: bool) -> str:
 
 
 def _compare_dump(src: Path, dumped: Path, files: list[str]) -> dict:
-    """Файли, які мали завантажитись, проти того, що вивантажилось із бази після завантаження."""
-    same, differs, missing = 0, [], []
+    """Файли, які мали завантажитись, проти того, що вивантажилось із бази після завантаження.
+    XML порівнюється за змістом: інший порядок властивостей чи префікси — format_only, а не розбіжність."""
+    import bas_xmldiff as xd
+    same, fmt, differs, missing = 0, 0, [], []
     for f in files:
         a, b = src / f, dumped / f
         if not a.exists():
@@ -1543,25 +1926,64 @@ def _compare_dump(src: Path, dumped: Path, files: list[str]) -> dict:
         if not b.exists():
             missing.append(f)
             continue
-        if f.lower().endswith(".bin"):
-            ok = a.read_bytes() == b.read_bytes()
-            line = ""
-        else:
-            xa = _norm(a.read_text(encoding="utf-8-sig", errors="replace"), f.lower().endswith(".xml"))
-            xb = _norm(b.read_text(encoding="utf-8-sig", errors="replace"), f.lower().endswith(".xml"))
+        ra, rb = a.read_bytes(), b.read_bytes()
+        low, line = f.lower(), ""
+        if low.endswith((".xml", ".bsl", ".txt", ".html")):
+            xa, xb = (_norm(r.decode("utf-8-sig", errors="replace"), low.endswith(".xml")) for r in (ra, rb))
             ok = xa == xb
-            line = ""
-            if not ok and not f.lower().endswith(".xml"):
+            if not ok and low.endswith(".xml"):
+                try:
+                    line = "; ".join(xd.differences(xd.parse(ra), xd.parse(rb)))
+                    if not line:
+                        same, fmt = same + 1, fmt + 1
+                        continue
+                except Exception as e:  # noqa: BLE001 — не XML: лишається текстове порівняння
+                    line = f"XML не прочитано: {str(e)[:100]}"
+            elif not ok:
                 la, lb = xa.split("\n"), xb.split("\n")
                 i = next((i for i, (p, q) in enumerate(zip(la, lb)) if p != q), min(len(la), len(lb)))
                 line = f"рядок {i + 1}: у файлі «{(la[i] if i < len(la) else '')[:120]}», " \
                        f"у базі «{(lb[i] if i < len(lb) else '')[:120]}»"
+        else:
+            ok = ra == rb
         if ok:
             same += 1
         else:
             differs.append(f + (f" ({line})" if line else ""))
-    return {"checked": same + len(differs) + len(missing), "same": same, "differs": differs[:30],
-            "missing_in_base": missing[:30]}
+    return {"checked": same + len(differs) + len(missing), "same": same, **({"format_only": fmt} if fmt else {}),
+            "differs": differs[:30], "missing_in_base": missing[:30]}
+
+
+CHILD_TAGS = {**{k: v for k, v in MD_CHILD.items() if k != "Commands"},
+              "CommonTemplates": "CommonTemplate", "CommonForms": "CommonForm"}
+
+
+def _descriptors(out: Path) -> dict[str, bytes | None]:
+    """Описи форм і макетів у вивантаженні: {відносний шлях: вміст, якщо поруч немає каталогу з наповненням}."""
+    res: dict[str, bytes | None] = {}
+    for folder in CHILD_TAGS:
+        for p in out.glob(f"{folder}/*.xml" if folder.startswith("Common") else f"*/*/{folder}/*.xml"):
+            res[p.relative_to(out).as_posix()] = None if p.with_suffix("").is_dir() else p.read_bytes()
+    return res
+
+
+def _lost_descriptors(out: Path, before: dict[str, bytes | None]) -> list[str]:
+    """Описи, яких після вивантаження не стало, хоча батьківський обʼєкт на них посилається. Платформа стирає опис
+    макета, з якого в базі прибрали вміст (сам макет у базі лишається)."""
+    lost = []
+    for rel in before:
+        p = out / rel
+        if p.exists():
+            continue
+        folder = p.parent
+        parent = out / "Configuration.xml" if folder.parent == out else folder.parent.with_suffix(".xml")
+        tag = CHILD_TAGS[folder.name]
+        try:
+            if f"<{tag}>{p.stem}</{tag}>" in parent.read_text(encoding="utf-8-sig", errors="replace"):
+                lost.append(rel)
+        except OSError:
+            pass
+    return sorted(lost)
 
 
 def _load_summary(text: str) -> tuple[dict, list[str], str]:
@@ -1602,6 +2024,16 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
         job["_live_log"] = str(step_log) if step_log else ""
 
     def launch(step_ops: list[str], step_log: Path, timeout: int) -> tuple[bool, str, int | None, bool]:
+        res = launch_once(step_ops, step_log, timeout)
+        until = time.time() + 60 * float(job.get("_wait_unlock") or 0)
+        while not res[0] and time.time() < until and LOCK_RX.search(res[1] or ""):
+            job["waiting_unlock"] = "база зайнята, Міст чекає й повторює спроби: " + _held_text(_holders(db))
+            time.sleep(20)
+            res = launch_once(step_ops, step_log, timeout)
+        job.pop("waiting_unlock", None)
+        return res
+
+    def launch_once(step_ops: list[str], step_log: Path, timeout: int) -> tuple[bool, str, int | None, bool]:
         for attempt in (1, 2):
             t0, code, timed_out, err = time.time(), None, False, ""
             try:
@@ -1660,9 +2092,15 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
                                 + ". Повторіть перевірку; якщо зависне знову, перевірте режими окремо (modes=[...]) "
                                 "або задайте більший check_timeout")
             return "check_timeout"
-        if ok:
+        # 101 (1) — «знайдено помилки». Якщо базовий рівень є і нових немає, для правок це успіх
+        known_only = (not ok and code in (1, 101) and holder.get("errors_total") and not holder.get("errors")
+                      and (check["baseline"] == "save" or holder.get("_compared")))
+        if known_only:
+            holder["result"] = f"нових помилок немає (відомих раніше: {holder['errors_total']})"
+        if ok or known_only:
             _remember_run(logs, key, time.time() - t0, holder.get("log_lines", 0))
-        return "done" if ok else "error"
+            return "done"
+        return "error"
 
     def verify(v: dict) -> None:
         """Після часткового завантаження: вивантажити ці ж обʼєкти й звірити з файлами (журнал платформи цього
@@ -1688,8 +2126,40 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
         if res["differs"] or res["missing_in_base"]:
             job["hint"] = ("Після завантаження в базі не те, що у файлах (verify.differs / missing_in_base). Для "
                            "модуля форми перевірте, що в список потрапив Form.xml саме цієї форми; для нового обʼєкта "
-                           "— що він є в Configuration.xml. Повторіть designer_load з тим самим списком; якщо "
-                           "розбіжність лишається, завантажте весь каталог (без files).")
+                           "— що він є в Configuration.xml. Формат XML тут уже не враховано: у дужках шлях до "
+                           "справжньої відмінності. Якщо вона неочікувана, повторіть designer_load з тим самим списком.")
+
+    def restore_lost(before: dict[str, bytes | None], out: Path, ext: str) -> None:
+        lost = _lost_descriptors(out, before)
+        if not lost:
+            return
+        lst = logs / f"{jid}-lost-list.txt"
+        lst.write_text("\n".join(o for o in map(_file_object, lost) if o), encoding="utf-8-sig")
+        slog = logs / f"{jid}-lost.log"
+        stage("dump", slog)
+        # в окремий каталог: часткове вивантаження не має зачепити ConfigDumpInfo.xml щойно оновленого
+        tmp = logs / f"{jid}-lost"
+        launch(["/DumpConfigToFiles", str(tmp), "-Format", "Hierarchical", "-listFile", str(lst)]
+               + (["-Extension", ext] if ext else []), slog, 1800)
+        done, failed = [], []
+        for rel in lost:
+            data = (tmp / rel).read_bytes() if (tmp / rel).exists() else before[rel]
+            if data is None:
+                failed.append(rel)
+                continue
+            (out / rel).parent.mkdir(parents=True, exist_ok=True)
+            (out / rel).write_bytes(data)
+            if (tmp / rel).with_suffix("").is_dir():
+                shutil.copytree((tmp / rel).with_suffix(""), (out / rel).with_suffix(""), dirs_exist_ok=True)
+            done.append(rel)
+        shutil.rmtree(tmp, ignore_errors=True)
+        if done:
+            job["restored"] = done[:50]
+            job["restored_note"] = ("Платформа під час вивантаження стерла ці описи, хоча обʼєкти в базі є (так буває з "
+                                    "макетом без вмісту). Міст довивантажив їх.")
+        if failed:
+            job["lost_files"] = failed[:50]
+            job["hint"] = "Частину файлів платформа стерла, хоча обʼєкти в базі є: поверніть lost_files з git."
 
     def run():
         t0 = time.time()
@@ -1722,6 +2192,9 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
                                         "змінено лише модулі чи макети). Завантаження виконано з кодом 0, але звірки "
                                         "не було: для повного каталогу вона не робиться")
                 job.pop("_verify", None)
+            if ok and job.get("_descriptors"):
+                restore_lost(job["_descriptors"], Path(job["dir"]), job.get("extension") or "")
+            job.pop("_descriptors", None)
             job["log"] = full[-(1500 if ok else 4000):]
             state = "done" if ok else "error"
             if not ok:
@@ -1783,7 +2256,8 @@ def _view(job: dict, verbose: bool = False) -> dict:
         elif res.get("log"):
             res["log"] = "\n".join(res["log"].splitlines()[-20:])
     if isinstance(res.get("check"), dict):
-        c = {k: v for k, v in res["check"].items() if k != "log" or res["check"].get("state") == "error"}
+        c = {k: v for k, v in res["check"].items()
+             if not k.startswith("_") and (k != "log" or res["check"].get("state") == "error")}
         res["check"] = c
     return res
 
@@ -1805,6 +2279,24 @@ async def _designer_wait(job: dict, wait: int, verbose: bool = False) -> dict:
                            f"designer_status(\"{job['job']}\", wait=600) — виклик повертається, щойно операція "
                            "завершиться, або через 10 хв.")
     return res
+
+
+ROOT_NAMES = {"configuration", "конфигурация", "конфігурація"}
+
+
+def _dev_dir(v: dict, path: str, ext: str) -> Path:
+    """Каталог XML: відносний шлях — від робочої папки проєкту бази, а не від поточного каталогу Мосту."""
+    root = Path(v["project_dir"]) if v.get("project_dir") else None
+    if path:
+        p = Path(path)
+        if p.is_absolute():
+            return p
+        if not root:
+            raise BridgeError("не задано робочу папку проєкту бази, тож вкажіть повний шлях")
+        return root / p
+    if not root:
+        raise BridgeError("не задано робочу папку проєкту бази (Пульт → база → Розробка)")
+    return root / "src" / ("cfe" if ext else "cf") / ext
 
 
 DUMP_CHILDREN = ("Формы", "Макеты", "Команды")
@@ -1841,7 +2333,7 @@ def _dump_children_info(info: Path, objects: list[str]) -> list[str]:
 @mcp.tool()
 async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", extension: str = "",
                         objects: list[str] | None = None, overwrite_local: bool = False, wait: int = 110,
-                        verbose: bool = False) -> dict:
+                        verbose: bool = False, wait_unlock: float = 0) -> dict:
     """Вивантажити конфігурацію бази в XML (Конфігуратор /DumpConfigToFiles). Пароль бази Міст підставляє сам,
     НЕ просіть його в користувача. Потрібен рівень config_access ≥ read.
     target_dir: за замовчуванням <project_dir>\\src\\cf (для розширення <project_dir>\\src\\cfe\\<імʼя>).
@@ -1852,11 +2344,13 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
     (objects_total — скільки всього вивантажено); невідоме імʼя — помилка зі списком таких імен.
     Якщо в каталозі є незакомічені правки, вивантаження зупиниться, щоб їх не стерти: закомітьте їх у git.
     overwrite_local=true стирає їх. Вказуйте, лише якщо користувач прямо про це попросив.
+    Відносний target_dir рахується від робочої папки проєкту бази. objects: корінь — "Configuration" (або «Конфигурация»).
+    wait_unlock: якщо база зайнята, чекати до стількох хвилин (не більше 60) і повторювати.
     wait: скільки секунд чекати результату (потім викликайте designer_status)."""
     try:
         v, db, logs = _designer_ctx(base, "read")
         ext = _ext_name(extension)
-        out = Path(target_dir) if target_dir else Path(v["project_dir"]) / "src" / ("cfe" if ext else "cf") / ext
+        out = _dev_dir(v, target_dir, ext)
         out.mkdir(parents=True, exist_ok=True)
         if mode not in ("auto", "full", "changes"):
             raise BridgeError("mode: auto | full | changes")
@@ -1867,8 +2361,8 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
         ops = ["/DumpConfigToFiles", str(out), "-Format", "Hierarchical"]
         extra: dict = {}
         if objects:
-            objects = [o.strip() for o in objects if o.strip()]
-            roots = [o for o in objects if not CHILD_KINDS.match(o)]
+            objects = ["Configuration" if o.strip().lower() in ROOT_NAMES else o.strip() for o in objects if o.strip()]
+            roots = [o for o in objects if o != "Configuration" and not CHILD_KINDS.match(o)]
             children: list[str] = []
             if roots and not ext:
                 try:
@@ -1895,10 +2389,12 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
             incremental = mode == "changes" or (mode == "auto" and (out / "ConfigDumpInfo.xml").exists())
             ops += ["-update"] if incremental else []
             kind = "changes" if incremental else "full"
+            extra["_descriptors"] = await asyncio.to_thread(_descriptors, out)
         if ext:
             ops += ["-Extension", ext]
         job = _designer_start(base, "dump", db, ops, logs, {"dir": str(out), "mode": kind, "extension": ext,
-                                                            "overwrite_local": overwrite_local, **extra})
+                                                            "overwrite_local": overwrite_local, **extra,
+                                                            "_wait_unlock": min(max(0, wait_unlock), 60)})
         return await _designer_wait(job, wait, verbose)
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -1972,41 +2468,93 @@ def _check_root_partial(src: Path, lst: list[str], ext: str) -> None:
             "й повторіть; після завантаження звірте корінь: designer_dump(base, objects=[\"Configuration\"]).")
 
 
-FORM_PART = re.compile(r"^(.*/Ext/Form)/.+$", re.I)
+EXT_PART = re.compile(r"^(.+/Ext/[^/]+)/.+$", re.I)
 
 
 def _form_parts(src: Path, lst: list[str]) -> tuple[list[str], list[str]]:
-    """Модуль і інші файли всередині …/Ext/Form/ платформа окремо не приймає («Невідомий обʼєкт метаданих
-    ….Form.Ф.Ext»): вони вантажаться разом з Form.xml (керована форма) або Form.bin (звичайна)."""
+    """Файли всередині …/Ext/Form/, …/Ext/Template/, …/Ext/Help/ тощо платформа окремо не приймає («Невідомий обʼєкт
+    метаданих ….Ext»): вони вантажаться разом зі своїм Form.xml / Form.bin / Template.xml / Help.xml. Файли кореня
+    (Ext/…) вантажаться разом із Configuration.xml, якщо він є в списку."""
     out: list[str] = []
     replaced: list[str] = []
+    root = next((f for f in lst if f.lower() == "configuration.xml"), "")
     for f in lst:
-        m = FORM_PART.match(f)
+        m = EXT_PART.match(f)
+        whole = ""
         if m:
-            form = next((m.group(1) + x for x in (".xml", ".bin") if (src / (m.group(1) + x)).exists()), "")
-            if not form:
+            whole = next((m.group(1) + x for x in (".xml", ".bin") if (src / (m.group(1) + x)).exists()), "")
+            if not whole and m.group(1).lower().endswith("/ext/form"):
                 raise BridgeError(f"{f}: модуль форми вантажиться разом з Form.xml, а його в {src / m.group(1)}.xml немає")
-            replaced.append(f"{f} → {form}")
-            f = form
+        elif root and f.lower().startswith("ext/"):
+            whole = root
+        if whole:
+            replaced.append(f"{f} → {whole}")
+            f = whole
         if f not in out:
             out.append(f)
     return out, replaced
 
 
+SERVICE_FILES = re.compile(r"(ParentConfigurations\.bin|ConfigDumpInfo\.xml)$", re.I)
+
+
+def _load_files(src: Path, project: Path, files: list[str]) -> tuple[list[str], list[str]]:
+    """Список від агента (зокрема весь git diff) → шляхи відносно вивантаження і пропущені файли з причиною.
+    Невідомий шлях лишається у списку: далі буде помилка, бо це може бути одрук."""
+    try:
+        prefix = src.resolve().relative_to(project.resolve()).as_posix().strip(".")
+    except ValueError:
+        prefix = ""
+    out: list[str] = []
+    skipped: list[str] = []
+    for f in dict.fromkeys(x.strip().strip('"').replace("\\", "/") for x in files if x.strip()):
+        if Path(f).is_absolute():
+            try:
+                f = Path(f).resolve().relative_to(src.resolve()).as_posix()
+            except ValueError:
+                skipped.append(f"{f}: поза вивантаженням {src}")
+                continue
+        f = f[2:] if f.startswith("./") else f
+        if SERVICE_FILES.search(f):
+            skipped.append(f"{f}: службовий файл, частково не завантажується")
+            continue
+        inside = not prefix
+        if prefix and f.lower().startswith(prefix.lower() + "/") and not (src / f).exists():
+            f, inside = f[len(prefix) + 1:], True
+        # поза Ext/ у вивантаженні бувають лише .xml, а в корені — лише Configuration.xml
+        if (src / f).exists() and "ext" not in f.lower().split("/")[:-1] and f.lower() != "configuration.xml" and (
+                "/" not in f or not f.lower().endswith(".xml")):
+            skipped.append(f"{f}: не файл конфігурації")
+        elif (src / f).exists():
+            out.append(f)
+        elif not inside and (project / f).exists():
+            skipped.append(f"{f}: поза вивантаженням {prefix}")
+        elif guard.was_deleted(src, f):
+            skipped.append(f"{f}: файл вилучено. Щоб обʼєкт зник і з бази, у списку має бути XML його батька "
+                           "(для обʼєкта верхнього рівня — Configuration.xml)")
+        else:
+            out.append(f)
+    return out, skipped
+
+
 @mcp.tool()
 async def designer_load(base: str, files: list[str] | None = None, source_dir: str = "", update_db: bool = False,
-                        extension: str = "", check: bool = False, check_timeout: int = 0, wait: int = 110,
-                        verbose: bool = False, verify: bool = True) -> dict:
+                        extension: str = "", check: bool | str = False, check_timeout: int = 0, wait: int = 110,
+                        verbose: bool = False, verify: bool = True, wait_unlock: float = 0) -> dict:
     """Завантажити XML-файли в конфігурацію копії (/LoadConfigFromFiles), за потреби одразу оновити БД (/UpdateDBCfg).
     Потрібен config_access = load. Перед цим зробіть обовʼязкові перевірки з project_info (BSL LS тощо) і коміт.
     files: відносні шляхи для часткового завантаження (напр. "CommonModules/Х/Ext/Module.bsl", "Catalogs/Y.xml");
-    без files завантажується весь каталог. source_dir: за замовчуванням <project_dir>\\src\\cf.
+    можна передати повний список із git diff: частини макетів, довідок і картинок замінюються на їхній XML, файли поза
+    вивантаженням і вилучені пропускаються (files_replaced, files_skipped). Без files завантажується весь каталог.
+    wait_unlock: якщо база зайнята, чекати до стількох хвилин і повторювати. source_dir: за замовчуванням <project_dir>\\src\\cf.
     extension: завантажити розширення (з <project_dir>\\src\\cfe\\<імʼя>); якщо його ще немає в базі, воно буде створене.
     Для розширень потрібен ще дозвіл «встановлювати розширення» (extensions = true).
     Модуль форми (…/Forms/Ф/Ext/Form/Module.bsl) окремо не вантажиться: Міст сам замінить його на Form.xml форми.
     update_db=true оновлює БД одразу після завантаження, окремого виклику не треба.
     check=true після успішного завантаження запускає синтакс-контроль (як designer_check з baseline="compare")
-    і повертає в полі check лише нові помилки; check_timeout — як у designer_check.
+    і повертає в полі check лише нові помилки (це вся конфігурація: 3–5 хв). check="quick" — замість цього до
+    завантаження bsl_diff лише змінених модулів відносно HEAD (секунди): синтаксична помилка зупиняє завантаження, а
+    нові зауваження — у полі bsl. Для проміжних завантажень; перед здачею роботи — check=true; check_timeout — як у designer_check.
     Етапи видно в stage: load → update_db → verify → check → done. Після завантаження load_summary («нових: N,
     змінених: M») і new_objects. Платформа часто не пише в журнал про змінені модулі, тож «змінених: 0» нічого не
     доводить. Тому для files Міст після завантаження вивантажує ці ж обʼєкти й звіряє з файлами (verify=true за
@@ -2022,14 +2570,15 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
         if ext and not v.get("extensions"):
             raise BridgeError(f"для бази '{base}' не дозволено встановлювати розширення. Дозволити може людина: "
                               f"settings_update_base(base, {{\"extensions\": true}}) → підтвердження в Пульті.")
-        src = Path(source_dir) if source_dir else Path(v["project_dir"]) / "src" / ("cfe" if ext else "cf") / ext
+        src = _dev_dir(v, source_dir, ext)
         if not (src / "Configuration.xml").exists():
             raise BridgeError(f"у каталозі {src} немає Configuration.xml, тому це не XML-вивантаження конфігурації")
         ops = ["/LoadConfigFromFiles", str(src)]
-        extra: dict = {"dir": str(src), "update_db": update_db}
+        extra: dict = {"dir": str(src), "update_db": update_db, "_wait_unlock": min(max(0, wait_unlock), 60)}
         if files:
-            skip = re.compile(r"(ParentConfigurations\.bin|ConfigDumpInfo\.xml)$", re.I)
-            lst = [f.strip().replace("\\", "/") for f in files if f.strip() and not skip.search(f.strip())]
+            lst, skipped = await asyncio.to_thread(_load_files, src, Path(v["project_dir"] or src), files)
+            if skipped:
+                extra["files_skipped"] = skipped[:50]
             lst, replaced = _form_parts(src, lst)
             if replaced:
                 extra["files_replaced"] = replaced
@@ -2052,6 +2601,19 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
                               "скопійовано з наявного). Дайте копіям нові UUID: " + "; ".join(problems[:15]) + more)
         if note:
             extra["uuid_check"] = note
+        if check not in (True, False, "quick"):
+            raise BridgeError('check: true | false | "quick"')
+        if check == "quick":
+            check = False
+            mods = [f.relative_to(src).as_posix() for x in extra.get("files", []) for f in
+                    ([src / x] if x.lower().endswith(".bsl") else (src / re.sub(r"\.(xml|bin)$", "", x, flags=re.I)).glob("*.bsl")
+                     if "/ext/" in x.lower() else [])]
+            if not extra.get("files"):
+                raise BridgeError('check="quick" працює зі списком files; для всієї конфігурації — check=true')
+            quick = await asyncio.to_thread(_bsl_check, src, mods, "HEAD", None) if mods else {"note": "модулів у списку немає", "_parse": []}
+            if quick.pop("_parse"):
+                return {"error": "нічого не завантажено: у модулях синтаксичні помилки", "bsl": quick}
+            extra["bsl"] = quick
         ops += ["-Format", "Hierarchical"] + (["-Extension", ext] if ext else [])
         if update_db and ext:  # розширення: в одному запуску, без другого -Extension (двічі платформа не приймає)
             steps = [("load_update_db", ops + ["/UpdateDBCfg"])]
@@ -2068,6 +2630,130 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
         await _run(_disconnect, base)
         job = _designer_start(base, "load", db, ops, logs, extra, check=chk, steps=steps)
         return await _designer_wait(job, wait, verbose)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+def _bsl_check(src: Path, files: list[str], ref: str, base_dir: Path | None) -> dict:
+    """Нові зауваження BSL LS у файлах відносно коміту або іншого каталогу (напр. свіжого вивантаження)."""
+    import bas_bsl
+    tools = bc.dev_tools(bc.load(bc.follow_moved(CONFIG_PATH))[0])
+    if not tools["java"] or not tools["bsl_ls"]:
+        raise BridgeError("немає " + ", ".join(tools["missing"]) + ": поставити можна в Пульті → «Налаштування» → «Стан системи»")
+    try:
+        if not files:
+            if base_dir:
+                raise BridgeError("з base_dir вкажіть files")
+            files = bas_bsl.changed_modules(src, ref)
+        mods = [f.replace("\\", "/") for f in files if f.lower().endswith(".bsl")]
+        after = {f: (src / f).read_bytes() for f in dict.fromkeys(mods) if (src / f).is_file()}
+        before = {f: ((base_dir / f).read_bytes() if (base_dir / f).is_file() else None) if base_dir else
+                  bas_bsl.git_bytes(src, "show", f"{ref}:./{f}") for f in after}
+        res = bas_bsl.new_remarks(tools["java"], tools["bsl_ls"], before, after)
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        raise BridgeError(f"BSL LS: {str(e)[:600]}") from None
+    count: dict[str, int] = {}
+    for d in res["new"]:
+        count[d["severity"]] = count.get(d["severity"], 0) + 1
+    main = [d for d in res["new"] if d["severity"] in ("Error", "Warning")]
+    out = {"compared_with": str(base_dir or ref), "files": res["files"], "new_count": count,
+           "new": main[:40], "known": res["total"] - len(res["new"]), "gone": res["gone"], "_parse": res["parse_errors"]}
+    if len(main) > 40:
+        out["new_more"] = len(main) - 40
+    if not res["files"]:
+        out["note"] = f"змінених модулів відносно {base_dir or ref} немає. Якщо правку вже закомічено, вкажіть попередній коміт"
+    return out
+
+
+@mcp.tool()
+async def bsl_diff(base: str, files: list[str] | None = None, base_ref: str = "HEAD", base_dir: str = "",
+                   source_dir: str = "", extension: str = "") -> dict:
+    """Лише НОВІ зауваження BSL Language Server після правки: змінені модулі до й після, одним викликом (секунди,
+    а не вся конфігурація). files: шляхи .bsl відносно вивантаження; без них — усі модулі, змінені відносно
+    base_ref, і нові файли. base_ref: коміт, з яким порівнювати (HEAD — незакомічені правки). base_dir: замість
+    коміту — інший каталог (напр. свіже вивантаження після port_changes). source_dir: за замовчуванням src\\cf.
+    Відповідь: new — нові помилки й попередження (файл, рядок, код), new_count за рівнями (стильові Information і Hint
+    лише в лічильнику), known — скільки було й раніше, gone — скільки зникло. Перевірку платформою не замінює."""
+    try:
+        _, _db, _logs = _designer_ctx(base, "read")
+        v = _view_of(base)
+        ext = _ext_name(extension)
+        src = _dev_dir(v, source_dir, ext)
+        if not src.is_dir():
+            raise BridgeError(f"немає каталогу {src}")
+        res = await asyncio.to_thread(_bsl_check, src, files or [], base_ref, _dev_dir(v, base_dir, "") if base_dir else None)
+        if res.pop("_parse"):
+            res["warning"] = "Є синтаксичні помилки (ParseError): такий модуль не завантажувати"
+        return res
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+async def port_changes(base: str, from_commit: str, to_commit: str = "HEAD", source_base: str = "",
+                       fresh_dir: str = "", out_dir: str = "") -> dict:
+    """Перенести доробки у СВІЖУ копію: зміни src\\cf між двома комітами накладаються на свіже вивантаження цієї
+    копії триточковим злиттям. У базу нічого не завантажує.
+    base: копія, куди переносимо. source_base: база, у проєкті якої коміти (за замовчуванням та сама).
+    Крок 1 — без fresh_dir: список обʼєктів, які треба свіжо вивантажити, і готовий виклик designer_dump.
+    Крок 2 — з fresh_dir: злиття в out_dir (за замовчуванням src\\port-<час>): taken — свіжа копія цього файлу не
+    міняла, взято доробку; merged — злито обидва боки; already — уже є; conflicts — розібрати вручну (файли з мітками
+    <<<<<<< лежать у out_dir\\_conflicts і в список завантаження не входять); missing_in_fresh — обʼєкта в новій
+    версії немає; deleted_in_source — доробка вилучила файл. files — готовий список для designer_load(source_dir=out_dir).
+    Поруч Міст кладе свіжі файли, без яких часткове завантаження затерло б модулі."""
+    try:
+        import bas_port
+        v, _db, _logs = _designer_ctx(base, "read")
+        src_view = _view_of(source_base) if source_base else v
+        if source_base:
+            allowed_base(source_base, "read")
+        src = _dev_dir(src_view, "", "")
+        if not src.is_dir():
+            raise BridgeError(f"немає вивантаження {src}")
+        for ref in (from_commit, to_commit):
+            if not re.fullmatch(r"[\w./~^@{}\-]{1,100}", ref) or ref.startswith("-"):
+                raise BridgeError(f"не схоже на коміт: {ref}")
+        items = await asyncio.to_thread(bas_port.changes, src, from_commit, to_commit)
+        if not items:
+            return {"files": [], "note": f"між {from_commit} і {to_commit} у {src} змін немає"}
+        if not fresh_dir:
+            new = {f[:-4] for s, f in items if s == "A" and f.count("/") == 1 and f.lower().endswith(".xml")}
+            objs, other = [], []
+            for s, f in items:
+                top = "/".join(f.split("/")[:2])
+                if re.sub(r"\.xml$", "", top, flags=re.I) in new:
+                    continue  # новий обʼєкт: у свіжій копії його немає
+                if f.lower() == "configuration.xml" or f.lower().startswith("ext/"):
+                    objs.append("Configuration")
+                    continue
+                kind, name = MD_FOLDERS.get(f.split("/")[0]), re.sub(r"\.xml$", "", top.split("/")[-1], flags=re.I)
+                (objs if kind else other).append(f"{kind}.{name}" if kind else f)
+            objs = sorted(set(objs))
+            res = {"changed_files": len(items), "new_objects": sorted(new), "objects_to_dump": objs,
+                   "next": f"designer_dump(\"{base}\", objects=<objects_to_dump>, target_dir=\"src/fresh\", mode=\"full\"), "
+                           "потім port_changes ще раз із тими самими комітами й fresh_dir=\"src/fresh\""}
+            if other:
+                res["dump_whole"] = other[:20]
+                res["next"] += ". Для файлів у dump_whole потрібне повне вивантаження (без objects)"
+            return res
+        fresh = _dev_dir(v, fresh_dir, "")
+        if not fresh.is_dir():
+            raise BridgeError(f"немає свіжого вивантаження {fresh}")
+        out = _in_project(v, out_dir or f"src/port-{_stamp()}", "out_dir")
+        if out.exists() and any(out.iterdir()):
+            raise BridgeError(f"{out} не порожній: вкажіть інший каталог, щоб не змішати результати")
+        out.mkdir(parents=True, exist_ok=True)
+        res = await asyncio.to_thread(bas_port.port, src, from_commit, to_commit, fresh, out, items)
+        res = {"out_dir": str(out), **{k: x for k, x in res.items() if x or k in ("files", "conflicts")}}
+        res["next"] = (("Спершу розберіть conflicts: виправлений файл покладіть у out_dir на його місце й додайте до files. "
+                        if res["conflicts"] or res.get("missing_in_fresh") else "")
+                       + f"Перевірте bsl_diff(\"{base}\", files, source_dir=out_dir, base_dir=fresh_dir), потім "
+                         f"designer_load(\"{base}\", files, source_dir=out_dir, update_db=true, check=true)")
+        audit({"tool": "port_changes", "base": base, "from": from_commit, "to": to_commit, "out": str(out),
+               "files": len(res["files"]), "conflicts": len(res["conflicts"])})
+        return res
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        return _err(BridgeError(str(e)))
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
@@ -2107,20 +2793,35 @@ def _cc_script(name: str) -> Path:
     cc = bc.dev_tools(load_config()).get("cc_skills")
     f = Path(cc or "") / ".claude" / "skills" / name / "scripts" / f"{name}.py"
     if not cc or not f.exists():
-        raise BridgeError("не знайдено скіли 1С (cc-1c-skills). Відкрийте Пульт → «Стан системи» і натисніть «Встановити»")
+        raise BridgeError("не знайдено скіли 1С (cc-1c-skills). Відкрийте Пульт → «Налаштування» → «Стан системи» і натисніть «Встановити»")
     if name == "epf-build":  # скіли могли оновити повз Міст: виправлення накладаються тут же (повторно — ні)
         import bas_cc_patch
         bas_cc_patch.patch_tree(Path(cc))
     return f
 
 
-def _in_project(v: dict, rel: str, what: str) -> Path:
-    """Шлях лише всередині робочої папки проєкту бази (без виходу через «..»)."""
+def _work_roots(v: dict) -> list[Path]:
+    """Де можна читати й складати XML та файли обробок: проєкт цієї бази, проєкти інших копій, тимчасовий каталог."""
+    import tempfile
+    roots = [v.get("project_dir")]
+    try:
+        cfg = load_config()
+        roots += [(p.get("dev") or {}).get("project_dir") for p in cfg.get("bases", {}).values() if p.get("copy") is True]
+    except Exception:  # noqa: BLE001
+        pass
+    return list(dict.fromkeys(Path(os.path.realpath(r)) for r in [*roots, tempfile.gettempdir()] if r))
+
+
+def _in_project(v: dict, rel: str, what: str, others: bool = False) -> Path:
+    """Шлях лише всередині робочої папки проєкту бази (без виходу через «..»); others — також у проєктах інших
+    копій і в тимчасовому каталозі (для XML-джерел обробок)."""
     root = Path(os.path.realpath(v["project_dir"]))
     f = Path(rel)
     f = Path(os.path.realpath(f if f.is_absolute() else root / f))
-    if not f.is_relative_to(root):
-        raise BridgeError(f"{what} має бути в робочій папці проєкту {root}, а не {f}")
+    if not f.is_relative_to(root) and not (others and any(f != r and f.is_relative_to(r) for r in _work_roots(v))):
+        raise BridgeError(f"{what} має бути в робочій папці проєкту {root}"
+                          + (", у проєкті іншої бази з list_bases або в тимчасовому каталозі" if others else "")
+                          + f", а не {f}")
     return f
 
 
@@ -2144,6 +2845,8 @@ def _epf_job(base: str, kind: str, cmd: list[str], logs: Path, extra: dict, done
             job.update(state="error", log="перевищено 30 хв")
         except Exception as e:  # noqa: BLE001
             job.update(state="error", log=str(e))
+        if job["state"] == "done":
+            job["_log"] = job.pop("log", "")  # самі шляхи й командні рядки; потрібен лише з помилкою
         if done:
             try:
                 done(job)
@@ -2167,6 +2870,7 @@ def _epf_ctx(base: str) -> tuple[dict, dict, Path, str]:
 async def epf_dump(base: str, epf: str, out_dir: str = "", overwrite: bool = False, wait: int = 120) -> dict:
     """Розібрати зовнішню обробку чи звіт (.epf / .erf) у XML-файли, щоб читати й правити код.
     epf: шлях у робочій папці проєкту (зазвичай «epf\\Імʼя.epf»). out_dir: куди (за замовчуванням src\\epf\\<Імʼя>).
+    Повним шляхом можна вказати й проєкт іншої бази з list_bases або тимчасовий каталог (порівняти версії).
     Розбирає Конфігуратор цієї копії (потрібен config_access не нижче read): так зберігаються посилальні типи
     реквізитів (СправочникСсылка тощо), які в порожній базі зникли б. Дані бази не змінюються.
     Стан тривалого розбору: designer_status(job)."""
@@ -2174,16 +2878,16 @@ async def epf_dump(base: str, epf: str, out_dir: str = "", overwrite: bool = Fal
         v, db, logs = _designer_ctx(base, "read")
         if not v.get("project_dir"):
             raise BridgeError("не задано робочу папку проєкту бази (Пульт → база → Розробка)")
-        root = Path(v["project_dir"])
-        f = _in_project(v, epf if Path(epf).is_absolute() or Path(epf).parts[:1] == ("epf",) else str(Path("epf") / epf), "обробка")
+        root = Path(os.path.realpath(v["project_dir"]))
+        f = _in_project(v, epf if Path(epf).is_absolute() or Path(epf).parts[:1] == ("epf",) else str(Path("epf") / epf), "обробка", others=True)
         if f.suffix.lower() not in (".epf", ".erf") or not f.is_file():
             raise BridgeError(f"немає файлу обробки чи звіту {f}")
-        out = _in_project(v, out_dir or str(Path("src") / "epf" / f.stem), "каталог для XML")
+        out = _in_project(v, out_dir or str(Path("src") / "epf" / f.stem), "каталог для XML", others=True)
         if out.exists() and any(out.iterdir()) and not overwrite:
             raise BridgeError(f"каталог {out} не порожній. Щоб перезаписати, overwrite=true (спершу закомітьте правки)")
         out.mkdir(parents=True, exist_ok=True)
         job = _designer_start(base, "dump_epf", db, ["/DumpExternalDataProcessorOrReportToFiles", str(out), str(f)], logs,
-                              {"epf": str(f.relative_to(root)), "out_dir": str(out)})
+                              {"epf": str(f.relative_to(root) if f.is_relative_to(root) else f), "out_dir": str(out)})
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -2202,7 +2906,7 @@ def _epf_build_cmd(v: dict, v8: str, src: Path, out: Path, check: bool) -> list[
 
 
 def _epf_src(v: dict, src: str) -> Path:
-    f = _in_project(v, src, "XML-джерела обробки")
+    f = _in_project(v, src, "XML-джерела обробки", others=True)
     if f.is_dir():
         xml = [x for x in f.glob("*.xml")]
         if len(xml) != 1:
@@ -2289,14 +2993,15 @@ def _epf_explain(src: Path, log: str) -> list[str]:
            for ref, files in sorted(found.items())]
     cp = re.search(r"CommonPicture\.([^\W\d]\w*)", log or "")
     if cp:
-        out.append(f"CommonPicture.{cp.group(1)}: перевірте Пульт → «Стан системи» → «Виправлення Мосту для скілів 1С»")
+        out.append(f"CommonPicture.{cp.group(1)}: перевірте Пульт → «Налаштування» → «Стан системи» → «Виправлення Мосту для скілів 1С»")
     return out[:20]
 
 
 @mcp.tool()
 async def epf_build(base: str, src: str, epf: str = "", check: bool = True, wait: int = 180) -> dict:
     """Зібрати зовнішню обробку чи звіт з XML у файл у <project_dir>\\epf (звідти її бере enterprise_run).
-    src: кореневий XML або каталог з ним (наприклад «src\\epf\\МояОбробка»). epf: імʼя файлу (за замовчуванням
+    src: кореневий XML або каталог з ним (наприклад «src\\epf\\МояОбробка»); повним шляхом — також із проєкту іншої
+    бази з list_bases або з тимчасового каталогу. epf: імʼя файлу (за замовчуванням
     <Імʼя>.epf). check: перед збиранням синтакс-контроль модулів у режимі бази (звичайний / керований застосунок),
     з загальними модулями з src\\cf, якщо вони вивантажені. З помилками файл не створюється.
     База користувача не відкривається. Стан тривалого збирання: designer_status(job)."""
@@ -2357,8 +3062,10 @@ UNSAFE_WARNING_HINT = ("Перед відкриттям обробки 1С по�
                        "(Адміністрування → Користувачі) — це рішення людини, не асистента.")
 
 
-def _epf_file(v: dict, epf: str) -> tuple[Path, str]:
+def _epf_file(v: dict, epf: str, kinds: tuple[str, ...] = (".epf",)) -> tuple[Path, str]:
     """Обробка лише з <project_dir>\\epf (без виходу за межі через «..» чи посилання). Повертає (файл, відносний шлях)."""
+    if not v.get("project_dir"):
+        raise BridgeError("не задано робочу папку проєкту бази (Пульт → база → Розробка)")
     root = Path(v["project_dir"]) / "epf"
     if not root.is_dir():
         raise BridgeError(f"немає каталогу обробок {root}. Покладіть обробку туди")
@@ -2367,8 +3074,8 @@ def _epf_file(v: dict, epf: str) -> tuple[Path, str]:
     real, real_root = Path(os.path.realpath(f)), Path(os.path.realpath(root))
     if not real.is_relative_to(real_root):
         raise BridgeError(f"обробку можна запускати лише з {root}, а не з {f}")
-    if real.suffix.lower() != ".epf":
-        raise BridgeError("запускати можна лише зовнішню обробку .epf")
+    if real.suffix.lower() not in kinds:
+        raise BridgeError(f"тут потрібен файл {' або '.join(kinds)}")
     if not real.is_file():
         raise BridgeError(f"немає файлу {real}")
     return real, str(real.relative_to(real_root))
@@ -2641,7 +3348,7 @@ async def enterprise_status(job: str = "", wait: int = 60) -> dict:
     if not j or j["kind"] != "enterprise":
         return {"error": f"запуску '{job}' немає (Міст міг перезапуститися)"}
     res = await _designer_wait(j, wait)
-    return _post_view(j, res) if j.get("post_test") else res
+    return _post_view(j, res) if j.get("post_test") else _form_view(j, res) if j.get("form_check") else res
 
 
 # ───────────────────────────── пробне проведення документів ─────────────────────────────
@@ -2704,6 +3411,32 @@ def _post_refs(base: str, db: dict, query: str, params: dict, limit: int) -> lis
             raise BridgeError("перше поле запиту має бути посиланням на документ (напр. ВЫБРАТЬ Д.Ссылка ИЗ Документ.Х КАК Д)")
         out.append((md.Имя, c.String(ref.УникальныйИдентификатор()).lower()))
     return out
+
+
+async def _post_code(base: str, db: dict, v: dict, code: str, params: dict | None, via: str) -> tuple[str, str]:
+    """post_test(code=…): перевірити код так само, як у preview_code, і підготувати параметри для клієнта 1С."""
+    allowed_base(base, "data")
+    if not _full_access(db):
+        raise BridgeError("code дозволено лише для копій з повним доступом (access=data, confirm=none, run_epf=free): "
+                          "його вмикає людина в Пульті. Без нього — preview_code")
+    if via == "com":
+        raise BridgeError("code через COM — це preview_code")
+    if await _run(_forms_kind, base, db, v) != "звичайні":
+        raise BridgeError("у базі керовані форми: повідомлення проведення показує preview_code, code тут не потрібен")
+    try:
+        code = guard.normalize_code(code)
+    except ValueError as e:
+        raise BridgeError(str(e)) from None
+    bad = guard.check_code(code)
+    if bad:
+        raise BridgeError(guard.explain(bad))
+    params = check_params(params)
+    return code, await _run(_serialized, base, db, params) if params else ""
+
+
+def _serialized(base: str, db: dict, params: dict) -> str:
+    c = _ctx(base, db)
+    return str(c.ЗначениеВСтрокуВнутр(_to_1c(c, params)))
 
 
 def _post_com(base: str, db: dict, docs: list[tuple[str, str]]) -> dict:
@@ -2788,6 +3521,19 @@ def _post_view(job: dict, res: dict) -> dict:
     results = _post_parse(text, platform)
     for k in ("log", "log_head", "log_tail", "log_truncated", "files", "files_more", "platform_log"):
         res.pop(k, None)
+    if job.get("post_code"):
+        for f in job.get("post_files", []):
+            Path(f).unlink(missing_ok=True)
+        r = results[0] if results else {"ok": False, "presentation": "", "error": "код не виконано: " + text.strip()[-500:]}
+        res.update(via="client", success=r["ok"], result=r["presentation"], error="" if r["ok"] else r["error"])
+        if r["ok"] and r["error"]:
+            res["messages"] = r["error"]
+        if "BAS-TX" in r["error"]:
+            res["data_may_have_changed"] = True
+            res["warning"] = "Код завершив транзакцію зсередини: дані могли змінитися. Негайно повідомте користувача."
+        else:
+            res["rolled_back"] = "код виконано в транзакції, яку обробка відмінила: дані не змінено"
+        return res
     res.update(via="client", **_post_summary(results))
     if job["state"] == "done" and len(results) < job.get("post_count", 0):
         res["warning"] = (f"оброблено {len(results)} з {job['post_count']} документів: обробка зупинилася раніше. "
@@ -2798,7 +3544,8 @@ def _post_view(job: dict, res: dict) -> dict:
 
 @mcp.tool()
 async def post_test(base: str, documents: list[str] | None = None, query: str = "", params: dict | None = None,
-                    via: str = "auto", timeout: int = 1800, start_timeout: int = 0, wait: int = 300) -> dict:
+                    via: str = "auto", timeout: int = 1800, start_timeout: int = 0, wait: int = 300,
+                    code: str = "") -> dict:
     """ПРОБНЕ проведення документів на копії: кожен документ проводиться в окремій транзакції, яку завжди
     відкочують, і повертаються помилки проведення й повідомлення. Дані не змінюються.
     documents: ["Документ.РеализацияТоваровУслуг:<УникальныйИдентификатор>", …] або query — запит, перше поле
@@ -2807,6 +3554,10 @@ async def post_test(base: str, documents: list[str] | None = None, query: str = 
     client — у клієнті 1С звичайного застосунку власною обробкою Мосту (запуск як enterprise_run: потрібні run_epf
     і exchange_dir, підтвердження — як для інших обробок). auto: звичайні форми → client (через COM код проведення
     таких конфігурацій часто падає з «Неприпустимий стан об'єкта»), керовані → com.
+    code (замість documents і query) — для документа, якого в базі ще немає: код 1С, що створює його й проводить
+    (той самий, що в preview_code; params → Параметры, Результат). Виконується в клієнті 1С звичайного застосунку й
+    відкочується, а повідомлення конфігурації про причину відмови видно у відповіді (через COM їх не видно). Лише для
+    копій з повним доступом (access=data, confirm=none, run_epf=free); для керованих форм вистачає preview_code.
     Відповідь: total, ok, errors_count, errors [{doc, presentation, error}] — у error і повідомлення 1С цього
     документа; skipped_count і skipped — документи, що не проводяться за задумом (проведення заборонене в
     метаданих, помічені на вилучення, або конфігурація так повідомляє): це не помилки; ok_with_messages. Для client, поки
@@ -2814,10 +3565,14 @@ async def post_test(base: str, documents: list[str] | None = None, query: str = 
     try:
         if via not in ("auto", "com", "client"):
             raise BridgeError("via: auto | com | client")
-        if bool(documents) == bool(query.strip()):
-            raise BridgeError("вкажіть або documents, або query")
+        if [bool(documents), bool(query.strip()), bool(code.strip())].count(True) != 1:
+            raise BridgeError("вкажіть щось одне: documents, query або code")
         v, db, logs = _designer_ctx(base, "none")
-        if query.strip():
+        extra = ""
+        if code.strip():
+            code, extra = await _post_code(base, db, v, code, params, via)
+            via, docs = "client", [("код", "")]
+        elif query.strip():
             params = check_params(params)
             docs = await _run(_post_refs, base, db, query, params, POST_LIMIT)
         else:
@@ -2850,22 +3605,109 @@ async def post_test(base: str, documents: list[str] | None = None, query: str = 
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(POST_EPF, dst)
         import hashlib  # імʼя за вмістом: повторний виклик після дозволу в Пульті — той самий параметр запуску
-        listing = "\n".join(f"{k}|{u}" for k, u in docs)
-        name = f"post-test-{hashlib.sha1(listing.encode('utf-8')).hexdigest()[:12]}.txt"
+        listing = "#КОД\n" + code if code else "\n".join(f"{k}|{u}" for k, u in docs)
+        name = f"post-test-{hashlib.sha1((listing + extra).encode('utf-8')).hexdigest()[:12]}.txt"
         xdir = Path(db["exchange_dir"])
         xdir.mkdir(parents=True, exist_ok=True)
         (xdir / name).write_text(listing, encoding="utf-8-sig")
+        if extra:
+            (xdir / (name + ".params")).write_text(extra, encoding="utf-8-sig", newline="")
         res = await enterprise_run(base, POST_EPF_REL, name, mode="ordinary", timeout=timeout,
                                    start_timeout=start_timeout, wait=wait)
         j = _jobs.get(res.get("job", ""))
         if not j:
             return res  # потрібне підтвердження в Пульті або помилка — як у enterprise_run
-        j.update(post_test=True, post_count=len(docs))
-        audit({"tool": "post_test", "base": base, "via": "client", "job": j["job"], "total": len(docs)})
+        j.update(post_test=True, post_count=len(docs), post_code=bool(code),
+                 post_files=[str(xdir / name), str(xdir / (name + ".params"))] if code else [])
+        audit({"tool": "post_test", "base": base, "via": "client", "job": j["job"], "total": len(docs),
+               **({"code": _shown_code(code, params or {})[:20000]} if code else {})})
         out = _post_view(j, res)
         if out["state"] == "running":
             out["hint"] = f"Проведення ще триває: enterprise_status(\"{j['job']}\", wait=600) поверне підсумок."
         return out
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+FORM_EPF = Path(__file__).parent / "epf" / "build" / "BASFormCheck.epf"
+FORM_EPF_REL = "_bas/BASFormCheck.epf"
+
+
+def _form_view(job: dict, res: dict) -> dict:
+    """Лог BASFormCheck → налаштування форми за розділами."""
+    if job["state"] == "running":
+        return res
+    for f in job.get("post_files", []):
+        Path(f).unlink(missing_ok=True)
+    text = _read_log(Path(job["log_file"]))
+    for k in ("log", "log_head", "log_tail", "log_truncated", "files", "files_more"):
+        res.pop(k, None)
+    sections: dict[str, list] = {}
+    success, error = False, ""
+    for ln in text.splitlines():
+        x = ln.split("\t")
+        if x[0] == "ИТОГ":
+            success, error = x[1:2] == ["OK"], " ".join(x[2:])
+        elif x[0] == "форма":
+            res["form"] = {"name": x[1], "title": x[2] if len(x) > 2 else "", "state": x[3] if len(x) > 3 else ""}
+        elif len(x) >= 4:
+            sections.setdefault(x[0], []).append(f"{x[1]} = {x[2]}" + (" (вимкнено)" if x[3] == "вимкнено" else ""))
+    res.update(success=success, settings=sections)
+    if not success:
+        res["error"] = error[:3000] or ("1С завершилася, не дійшовши до кінця. Можливо, її тримало вікно: «Попередження "
+                                        "безпеки», вибір користувача чи повідомлення під час запуску")
+    else:
+        res.pop("platform_log", None)
+        if not sections:
+            res["note"] = ("форма відкрилася, але налаштувань компонування в неї немає: такий звіт збирає запит власним "
+                           "кодом, а період і відбори тримає у своїх реквізитах")
+    return res
+
+
+@mcp.tool()
+async def form_check(base: str, form: str, params: dict | None = None, report: str = "", timeout: int = 180,
+                     wait: int = 150) -> dict:
+    """Що стоїть у налаштуваннях звіту після відкриття його ФОРМИ з параметрами: перевірка розшифровок, команд і
+    параметрів БСП («Отбор», «КлючВарианта», «СформироватьПриОткрытии») без людини за екраном. Міст запускає клієнт 1С
+    копії, власною обробкою відкриває форму, за 2 с читає КомпоновщикНастроек і закриває 1С. Звіт не формується.
+    form: "Отчет.ИмяОтчета.Форма" або "Отчет.Имя.Форма.ФормаОтчета"; для зовнішнього звіту report — файл .erf з
+    <project_dir>\\epf, а form — імʼя форми (порожньо — основна). params: параметри форми, посилання — {"$ref": …}.
+    Відповідь: form (імʼя, заголовок, чи відкрилася) і settings за розділами: параметр, відбір, фіксований відбір,
+    користувацький параметр, користувацький відбір. Лише керовані форми й копії з повним доступом (run_epf=free) та
+    каталогом обміну. Дані звіту — report_run."""
+    try:
+        v, db, _logs = _designer_ctx(base, "none")
+        allowed_base(base, "data")
+        if not _full_access(db):
+            raise BridgeError("form_check потребує повного доступу до копії (access=data, confirm=none, run_epf=free): "
+                              "його вмикає людина в Пульті")
+        if not db.get("exchange_dir"):
+            raise BridgeError(f"для бази '{base}' не задано каталог обміну (exchange_dir): його задає людина в Пульті")
+        if not FORM_EPF.exists():
+            raise BridgeError(f"немає {FORM_EPF}. Зберіть bridge/epf/src/BASFormCheck.xml")
+        if not report and not re.fullmatch(r"(Отчет|Обработка|ОбщаяФорма)\.\w+(\.Форма(\.\w+)?)?", form):
+            raise BridgeError('form: "Отчет.ИмяОтчета.Форма" або "Отчет.ИмяОтчета.Форма.ІмʼяФорми"')
+        if report and form and not form.isidentifier():
+            raise BridgeError("для зовнішнього звіту form — лише імʼя форми")
+        ext = await asyncio.to_thread(_external_file, base, db, report) if report else None
+        if await _run(_forms_kind, base, db, v) != "керовані":
+            raise BridgeError("у базі звичайні форми: form_check працює лише з керованими")
+        task = await _run(_serialized, base, db, {"Форма": form, "Параметры": check_params(params), "Файл": ext["path"] if ext else ""})
+        dst = Path(v["project_dir"]) / "epf" / FORM_EPF_REL
+        if not dst.exists() or dst.read_bytes() != FORM_EPF.read_bytes():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(FORM_EPF, dst)
+        xdir = Path(db["exchange_dir"])
+        xdir.mkdir(parents=True, exist_ok=True)
+        f = xdir / f"form-check-{_stamp()}.txt"
+        f.write_text(task, encoding="utf-8-sig", newline="")
+        res = await enterprise_run(base, FORM_EPF_REL, f.name, mode="managed", timeout=timeout, wait=wait)
+        j = _jobs.get(res.get("job", ""))
+        if not j:
+            f.unlink(missing_ok=True)
+            return res
+        j.update(form_check=True, post_files=[str(f)])
+        return _form_view(j, res)
     except Exception as e:  # noqa: BLE001
         return _err(e)
 

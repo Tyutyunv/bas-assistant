@@ -156,6 +156,25 @@ def fail(e) -> dict:
     return {"ok": False, "error": str(e)}
 
 
+def read_launcher(f: Path) -> list[dict]:
+    """ibases.v8i → [{name, type, path | server, ref}]. Вебклієнти й порожні групи пропускаємо."""
+    try:
+        text = f.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return []
+    out, name = [], ""
+    for ln in text.splitlines():
+        if ln.startswith("[") and ln.rstrip().endswith("]"):
+            name = ln.strip()[1:-1]
+        elif ln.lower().startswith("connect="):
+            conn = {k.lower(): x for k, x in re.findall(r'(\w+)="([^"]*)"', ln)}
+            if conn.get("file"):
+                out.append({"name": name, "type": "file", "path": conn["file"]})
+            elif conn.get("srvr") and conn.get("ref"):
+                out.append({"name": name, "type": "server", "server": conn["srvr"], "ref": conn["ref"]})
+    return out
+
+
 class Api:
     def __init__(self, page: str = "bases") -> None:
         self._window = None
@@ -232,8 +251,11 @@ class Api:
                 fresh, fpath, freg = self._ctx()
                 same = [(self._db(freg, bid) or {}).get(k) == db.get(k) for k in bc.IDENTITY_FIELDS]
                 if bid in fresh["bases"] and all(same):
+                    old = (fresh["bases"][bid].get("info") or {}).get("safe_mode")
                     fresh["bases"][bid]["info"] = {k: res.get(k) for k in ("config", "synonym", "version", "platform",
                                                                            "compatibility", "forms", "checked")}
+                    if old:
+                        fresh["bases"][bid]["info"]["safe_mode"] = old
                     bc.save(fresh, fpath)
         return res
 
@@ -245,6 +267,10 @@ class Api:
               "password": form.get("password") or old.get("password", ""),
               "v8path": form.get("v8path") or old.get("v8path") or bc.default_v8path(reg)}
         return self._probe(db)
+
+    def launcher_bases(self) -> dict:
+        """Бази зі списку запуску 1С цього користувача Windows: щоб у майстрі вибирати, а не вписувати шлях."""
+        return ok(bases=read_launcher(Path(os.environ.get("APPDATA", "")) / "1C" / "1CEStart" / "ibases.v8i"))
 
     # ───── бази (дії людини — застосовуються одразу) ─────
     @locked
@@ -266,6 +292,8 @@ class Api:
                     return fail("Вкажіть сервер 1С та імʼя бази на сервері.")
                 if form["server"].lower() not in [s.lower() for s in cfg["servers"]] and not form.get("allow_server"):
                     return fail(f"Сервер «{form['server']}» ще не дозволений. Поставте позначку, що на ньому лише копії.")
+            if form.get("run_epf", "off") not in ("", "off") and not form.get("exchange_dir"):
+                form["exchange_dir"] = str(Path(form.get("project_dir") or bc.default_project_dir(cfg, bid)) / "exchange")
             ch = {k: form[k] for k in fields if k in form}
             if not ch.get("password"):
                 ch.pop("password", None)

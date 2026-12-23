@@ -72,34 +72,34 @@ class Requests(unittest.TestCase):
         reset()
 
     def test_card_shows_the_base_and_all_changes(self):
-        run(b.settings_add_base("demo", {"type": "file", "path": r"D:\Copies\Demo", "config_access": "edit"}))
+        run(b.settings_base("demo", "add", {"type": "file", "path": r"D:\Copies\Demo", "config_access": "edit"}))
         r = reqs("pending")[0]
         self.assertEqual(r["after"]["path"], r"D:\Copies\Demo")
         self.assertFalse(r["before"]["copy"])
         self.assertEqual(set(r["raised"]), {"copy", "config_access"})
 
     def test_path_swap_cancels_request(self):
-        run(b.settings_add_base("demo", {"type": "file", "path": r"D:\Copies\Demo"}))
+        run(b.settings_base("demo", "add", {"type": "file", "path": r"D:\Copies\Demo"}))
         rid = reqs("pending")[0]["id"]
-        res = run(b.settings_update_base("demo", {"path": r"D:\PROD\Work"}))
+        res = run(b.settings_base("demo", "update", {"path": r"D:\PROD\Work"}))
         self.assertEqual(res["cancelled_requests"], [rid])
         with self.assertRaises(bc.ConfigError):
             bc.resolve_request(rid, True)
         self.assertFalse(view("demo")["copy"])
-        run(b.settings_update_base("demo", {"copy": True}))  # новий запит показує вже новий шлях
+        run(b.settings_base("demo", "update", {"copy": True}))  # новий запит показує вже новий шлях
         self.assertEqual(reqs("pending")[0]["after"]["path"], r"D:\PROD\Work")
 
     def test_ref_swap_on_allowed_server_cancels_request(self):
         reset(servers=["127.0.0.1"])
-        run(b.settings_add_base("srv", {"type": "server", "server": "127.0.0.1", "ref": "COPY"}))
+        run(b.settings_base("srv", "add", {"type": "server", "server": "127.0.0.1", "ref": "COPY"}))
         rid = reqs("pending")[0]["id"]
-        run(b.settings_update_base("srv", {"ref": "PROD"}))
+        run(b.settings_base("srv", "update", {"ref": "PROD"}))
         with self.assertRaises(bc.ConfigError):
             bc.resolve_request(rid, True)
         self.assertFalse(view("srv")["copy"])
 
     def test_swap_outside_bridge_is_caught_on_approve(self):
-        run(b.settings_add_base("demo", {"type": "file", "path": r"D:\Copies\Demo"}))
+        run(b.settings_base("demo", "add", {"type": "file", "path": r"D:\Copies\Demo"}))
         rid = reqs("pending")[0]["id"]
         edit(lambda cfg, reg: reg["databases"][0].update(path=r"D:\PROD\Work"))
         with self.assertRaises(bc.ConfigError):
@@ -107,14 +107,14 @@ class Requests(unittest.TestCase):
         self.assertFalse(view("demo")["copy"])
 
     def test_new_server_is_shown(self):
-        run(b.settings_add_base("srv", {"type": "server", "server": "new-srv", "ref": "COPY"}))
+        run(b.settings_base("srv", "add", {"type": "server", "server": "new-srv", "ref": "COPY"}))
         r = reqs("pending")[0]
         self.assertEqual((r["new_servers"], r["after"]["server"]), (["new-srv"], "new-srv"))
 
     def test_second_request_keeps_first(self):
-        run(b.settings_add_base("demo", {"type": "file", "path": r"D:\Copies\Demo"}))
+        run(b.settings_base("demo", "add", {"type": "file", "path": r"D:\Copies\Demo"}))
         first = reqs("pending")[0]["id"]
-        run(b.settings_update_base("demo", {"access": "data"}))
+        run(b.settings_base("demo", "update", {"access": "data"}))
         self.assertEqual(len(reqs("pending")), 1)
         with self.assertRaises(bc.ConfigError):  # старою карткою нових прав не схвалити
             bc.resolve_request(first, True)
@@ -122,7 +122,7 @@ class Requests(unittest.TestCase):
         self.assertEqual((view("demo")["copy"], view("demo")["access"]), (True, "data"))
 
     def test_removed_base_is_not_recreated(self):
-        run(b.settings_add_base("demo", {"type": "file", "path": r"D:\Copies\Demo"}))
+        run(b.settings_base("demo", "add", {"type": "file", "path": r"D:\Copies\Demo"}))
         rid = reqs("pending")[0]["id"]
         edit(lambda cfg, reg: cfg["bases"].pop("demo"))
         with self.assertRaises(bc.ConfigError):
@@ -131,12 +131,12 @@ class Requests(unittest.TestCase):
 
     def test_registry_only_base_can_be_confirmed(self):
         reset(dbs=[{"id": "old", "type": "file", "path": r"D:\Copies\Old"}])
-        run(b.settings_add_base("old", {}))
+        run(b.settings_base("old", "add", {}))
         bc.resolve_request(reqs("pending")[0]["id"], True)
         self.assertTrue(view("old")["copy"])
 
     def test_history_keeps_values_of_that_moment(self):
-        run(b.settings_add_base("demo", {"type": "file", "path": r"D:\Copies\Demo", "config_access": "edit"}))
+        run(b.settings_base("demo", "add", {"type": "file", "path": r"D:\Copies\Demo", "config_access": "edit"}))
         rid = reqs("pending")[0]["id"]
         bc.resolve_request(rid, True)
         edit(lambda cfg, reg: cfg["bases"]["demo"].update(config_access="load", access="data", extensions=True))
@@ -144,7 +144,7 @@ class Requests(unittest.TestCase):
         self.assertEqual((r["before"]["config_access"], r["after"]["config_access"], r["after"]["access"]), ("read", "edit", "read"))
 
     def test_old_format_request_cannot_be_approved(self):
-        run(b.settings_add_base("demo", {"type": "file", "path": r"D:\Copies\Demo"}))
+        run(b.settings_base("demo", "add", {"type": "file", "path": r"D:\Copies\Demo"}))
         cfg, path = bc.load()
         bc.write_json(bc.requests_path(cfg, path), [{"id": "old1", "ts": "2026-11-28T10:00:00", "base": "demo",
                                                      "changes": {"copy": True}, "why": [], "status": "pending"}])
@@ -570,7 +570,7 @@ class EnterpriseRun(unittest.TestCase):
         self.assertIn("error", self.call(epf=r"..\evil.epf"))  # каталог обробок обмежений і тут
 
     def test_agent_cannot_set_free(self):
-        run(b.settings_update_base("tst", {"run_epf": "free"}))
+        run(b.settings_base("tst", "update", {"run_epf": "free"}))
         self.assertEqual(len(reqs("pending")), 1)
         self.assertEqual(view("tst")["run_epf"], "each")
 
@@ -589,11 +589,11 @@ class EnterpriseRun(unittest.TestCase):
 
     def test_agent_cannot_enable_or_widen(self):
         self.base(run_epf="off", exchange_dir="")
-        run(b.settings_update_base("tst", {"run_epf": "allowed", "exchange_dir": str(TMP / "x2")}))
+        run(b.settings_base("tst", "update", {"run_epf": "allowed", "exchange_dir": str(TMP / "x2")}))
         self.assertEqual(len(reqs("pending")), 1)
         self.assertEqual((view("tst")["run_epf"], view("tst")["exchange_dir"]), ("off", ""))
         self.base(run_epf="allowed")
-        res = run(b.settings_update_base("tst", {"epf_trusted": [{"epf": "t.epf", "sha256": "0"}]}))
+        res = run(b.settings_base("tst", "update", {"epf_trusted": [{"epf": "t.epf", "sha256": "0"}]}))
         cfg, _ = bc.load()
         self.assertNotIn("epf_trusted", cfg["bases"]["tst"], res)
 

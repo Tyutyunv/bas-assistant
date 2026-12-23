@@ -28,6 +28,9 @@ def main() -> dict:
         except Exception:  # noqa: BLE001
             info[key] = ""
     mode = info["run_mode"].lower()
+    if db.get("disable_jobs"):  # свіжа копія: завдання (обміни, пошта) вимикаємо в самій базі
+        info["jobs_disabled"] = bb.disable_jobs(c)
+    info["full_rights"] = bb.full_rights(c)
     info["forms"] = "звичайні" if ("обычн" in mode or "ordinary" in mode or "звичайн" in mode) else "керовані"
     return info
 

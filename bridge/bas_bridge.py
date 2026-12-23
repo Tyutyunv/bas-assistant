@@ -4,7 +4,8 @@
   * без відкритих портів і веб-публікації: зʼєднання V83.COMConnector у процесі цього сервера;
   * працює з конфігураціями на звичайних і керованих формах, у т.ч. режим сумісності 8.2
     (код виконується в контексті сервера 1С, тип форм значення не має);
-  * лише бази, явно позначені в конфігу як копії (`"copy": true`); лише читання;
+  * бази, позначені людиною як копії (`"copy": true`), — усе, що вона дозволила; робочі (`"prod": true`) — лише
+    читання, а внесення даних готовими полями (enter_data) — з підтвердженням кожного пакета;
   * кожен виклик пишеться в журнал (JSON Lines).
 
 Запуск (stdio): python -E bas_bridge.py
@@ -31,7 +32,9 @@ from mcp.server.fastmcp import FastMCP
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bas_config as bc  # noqa: E402
+import bas_entry as entry  # noqa: E402
 import bas_guard as guard  # noqa: E402
+import bas_snapshot as snap  # noqa: E402
 
 APP_DIR = bc.APP_DIR
 CONFIG_PATH = bc.config_path()
@@ -41,8 +44,25 @@ mcp = FastMCP("bas-assistant")
 _call_tool = mcp._tool_manager.call_tool
 
 
+# Інструменти, обʼєднані в 0.7.0: стара назва → нова й те, що до неї додати. Старі інструкції в проєктах працюють далі.
+RENAMED: dict[str, tuple[str, dict]] = {
+    "enterprise_status": ("designer_status", {}), "epf_check": ("epf_build", {"check": "only"}),
+    "designer_extensions": ("base_info", {}), "settings_add_base": ("settings_base", {"action": "add"}),
+    "settings_update_base": ("settings_base", {"action": "update"}), "settings_remove_base": ("settings_base", {"action": "remove"}),
+    "testrunner_setup": ("settings_project_files", {"testrunner": True}), "open_panel": ("settings_get", {"open_panel": "bases"}),
+}
+DROPPED = {"designer_extensions": {"wait"}, "testrunner_setup": {"activate", "config_dir"}, "open_panel": {"page"}}
+
+
 async def _strict_call_tool(name: str, arguments: dict[str, Any], *a, **kw) -> Any:
     """Невідомий параметр — помилка, а не тихе ігнорування (агент думав, що filter діє, і отримав увесь список)."""
+    if name in RENAMED:
+        new, extra = RENAMED[name]
+        args = dict(arguments or {})
+        if name == "open_panel" and args.get("page"):
+            extra = {"open_panel": args["page"]}
+        arguments = {**{k: v for k, v in args.items() if k not in DROPPED.get(name, ())}, **extra}
+        name = new
     tool = mcp._tool_manager.get_tool(name)
     if tool is not None:
         known = list((tool.parameters or {}).get("properties", {}))
@@ -50,13 +70,13 @@ async def _strict_call_tool(name: str, arguments: dict[str, Any], *a, **kw) -> A
         if extra:
             from mcp.server.fastmcp.exceptions import ToolError
             raise ToolError(f"{name}: невідомі параметри {', '.join(extra)}. Параметри інструмента: {', '.join(known)}")
-        if isinstance((arguments or {}).get("base"), str) and arguments["base"] and name not in NEW_BASE_TOOLS:
+        new_base = name == "settings_base" and arguments.get("action") == "add"  # тут base — новий ідентифікатор
+        if isinstance((arguments or {}).get("base"), str) and arguments["base"] and not new_base:
             arguments = {**arguments, "base": resolve_base(arguments["base"])}
     return await _call_tool(name, arguments, *a, **kw)
 
 
 mcp._tool_manager.call_tool = _strict_call_tool
-NEW_BASE_TOOLS = {"settings_add_base"}  # тут base — новий ідентифікатор, його не підміняємо
 
 
 def _norm_path(p: str) -> str:
@@ -104,7 +124,7 @@ class BridgeError(Exception):
 def load_config() -> dict:
     path = bc.follow_moved(CONFIG_PATH)
     if not path.exists():
-        raise BridgeError(f"немає конфігу {path}. Відкрийте Пульт (open_panel) і додайте базу")
+        raise BridgeError(f"немає конфігу {path}. Відкрийте Пульт і додайте базу")
     cfg, _ = bc.load(path)
     cfg.setdefault("limits", {})
     cfg["limits"].setdefault("rows", 200)
@@ -119,10 +139,17 @@ def registry_bases(cfg: dict) -> dict[str, dict]:
     return {d["id"]: d for d in reg.get("databases", [])}
 
 
-ACCESS_LEVELS = ("read", "data")  # read — лише читання; data — ще й зміна даних (через пробний запуск + підтвердження)
+ACCESS_LEVELS = bc.ACCESS
 
 
-def allowed_base(base: str, need: str = "read") -> tuple[dict, dict]:
+def _prod_text(base: str, prof: dict) -> str:
+    return (f"«{prof.get('name') or base}» — РОБОЧА база. Для неї є лише читання: base_info, list_metadata, describe_object, "
+            "run_query" + (", а дані вносить enter_data (кожен пакет підтверджує людина)" if prof.get("access") == "entry" else "")
+            + ". Код, звіти, конфігурацію й обробки перевіряйте на копії")
+
+
+def allowed_base(base: str, need: str = "read", prod: bool = False) -> tuple[dict, dict]:
+    """Права на базу. prod=True кажуть лише інструменти, безпечні для робочої бази; решта її не отримає."""
     cfg = load_config()
     prof = cfg.get("bases", {}).get(base)
     if not prof:
@@ -131,30 +158,40 @@ def allowed_base(base: str, need: str = "read") -> tuple[dict, dict]:
         except Exception:  # noqa: BLE001
             reg_all = {}
         known = ", ".join(f"{k} ({p.get('name') or reg_all.get(k, {}).get('name', '')})"
-                          for k, p in cfg.get("bases", {}).items() if p.get("copy") is True)
+                          for k, p in cfg.get("bases", {}).items() if p.get("copy") is True or p.get("prod") is True)
         raise BridgeError(f"бази '{base}' немає в налаштуваннях BAS Асистента. Доступні: {known or 'жодної'}. "
                           "Можна вказати ідентифікатор, назву або шлях до бази")
-    if prof.get("copy") is not True:
+    prof = bc.effective(prof)
+    if prof.get("prod") is True:
+        if not prod:
+            raise BridgeError(_prod_text(base, prof))
+    elif prof.get("copy") is not True:
         raise BridgeError(f"база '{base}' не позначена в конфігу як копія, доступ заборонено")
     access = prof.get("access", "read")
     if access not in ACCESS_LEVELS:
         raise BridgeError(f"для бази '{base}' у налаштуваннях невідомий рівень доступу '{access}', тому доступ заборонено")
     if ACCESS_LEVELS.index(access) < ACCESS_LEVELS.index(need):
+        if prof.get("prod"):
+            raise BridgeError(_prod_text(base, prof) + ". Дозволити внесення даних може лише людина в Пульті")
         raise BridgeError(f"для бази '{base}' дозволено лише '{access}'; щоб змінювати дані, "
                           f"власник має вказати \"access\": \"{need}\" у конфігу BAS Асистента")
-    reg = registry_bases(cfg).get(base)
+    regs = registry_bases(cfg)
+    reg = regs.get(base)
     if not reg:
         raise BridgeError(f"бази '{base}' немає в реєстрі {cfg['registry']}")
     kind = reg.get("type", "file")
     if kind == "server":
         # Серверні бази: копію легко сплутати з робочою на тому ж кластері, тому — лише сервери з білого списку.
         allowed = [s.lower() for s in cfg.get("servers", [])]
-        if str(reg.get("server", "")).lower() not in allowed:
+        if str(reg.get("server", "")).lower() not in allowed and not prof.get("prod"):
             raise BridgeError(f"сервер '{reg.get('server')}' не в списку дозволених (\"servers\" у конфігу BAS Асистента)")
         if not reg.get("ref"):
             raise BridgeError("для серверної бази в реєстрі потрібне поле 'ref' (імʼя бази на сервері)")
     elif kind != "file":
         raise BridgeError(f"невідомий тип бази '{kind}'")
+    clash = bc.role_conflict(cfg, {"databases": list(regs.values())}, base)
+    if clash:
+        raise BridgeError(f"доступ зупинено: {clash}. Приберіть одну з них у Пульті")
     return cfg, {**reg, **prof}
 
 
@@ -174,7 +211,10 @@ _connections: dict[str, Any] = {}
 _keepalive: dict[str, tuple] = {}
 _conn_fp: dict[str, str] = {}       # відбиток реквізитів, з якими відкрито зʼєднання
 _last_used: dict[str, float] = {}
+_opened: dict[str, float] = {}      # коли відкрито зʼєднання (час годинника)
+_exclusive: dict[str, str] = {}     # базу зараз копіює або замінює Міст: підключатися не можна
 IDLE_SECONDS = 20 * 60              # без звернень — відключаємось (звільняємо сеанс і ліцензію)
+PROD_IDLE_SECONDS = 5 * 60          # у робочій базі сеанс не тримаємо: він заважає оновленню й займає ліцензію
 
 
 def _q(s: str) -> str:
@@ -271,12 +311,18 @@ def _fingerprint(db: dict) -> str:
 def _ctx(base: str, db: dict):
     """Зʼєднання саме з тією базою, що зараз у налаштуваннях: якщо реквізити змінилися — підключаємось заново."""
     fp = _fingerprint(db)
+    if base in _exclusive:
+        raise BridgeError(f"базу «{base}» зараз копіює або замінює Міст ({_exclusive[base]}). Дочекайтеся: "
+                          f"designer_status(\"{_exclusive[base]}\")")
     if base in _connections and _conn_fp.get(base) != fp:
         _disconnect(base)
         audit({"tool": "auto_disconnect", "base": base, "reason": "змінилися реквізити підключення"})
     if base not in _connections:
         _connections[base] = _connect(db)
         _conn_fp[base] = fp
+        _opened[base] = time.time()
+        if db.get("jobs_off") and not db.get("prod"):
+            _jobs_off(base)
     _last_used[base] = time.monotonic()
     return _connections[base]
 
@@ -285,12 +331,14 @@ def _sweep() -> list[str]:
     """Закрити зайві зʼєднання (в COM-потоці): довго без звернень, базу прибрано або змінено реквізити."""
     closed = []
     for base in list(_connections):
-        reason = ""
-        if time.monotonic() - _last_used.get(base, 0) > IDLE_SECONDS:
+        reason, idle = "", time.monotonic() - _last_used.get(base, 0)
+        if idle > IDLE_SECONDS:
             reason = "немає звернень"
         else:
             try:
-                _, db = allowed_base(base)
+                _, db = allowed_base(base, prod=True)
+                if db.get("prod") and idle > PROD_IDLE_SECONDS:
+                    reason = "немає звернень"
                 if _fingerprint(db) != _conn_fp.get(base):
                     reason = "змінилися реквізити підключення"
             except BridgeError:
@@ -304,12 +352,32 @@ def _sweep() -> list[str]:
     return closed
 
 
+def _release_asked() -> list[str]:
+    """Бази, які Пульт або інша сесія агента просить звільнити (знімок, оновлення конфігурації)."""
+    if not _connections:
+        return []
+    cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+    return [b for b in list(_connections) if bc.release_asked(cfg, path, b) > _opened.get(b, 0)]
+
+
+def _release(bases: list[str]) -> None:
+    for b in bases:
+        if _disconnect(b):
+            audit({"tool": "auto_disconnect", "base": b, "reason": "базу попросили звільнити"})
+
+
 def _start_sweeper() -> None:
     def loop():
+        n = 0
         while True:
-            time.sleep(60)
+            time.sleep(3)
+            n += 1
             try:
-                _executor.submit(_sweep).result()
+                asked = _release_asked()
+                if asked:
+                    _executor.submit(_release, asked).result()
+                if n % 20 == 0:
+                    _executor.submit(_sweep).result()
             except RuntimeError:  # Міст завершується
                 return
             except Exception:  # noqa: BLE001
@@ -387,6 +455,14 @@ def _base_info(base: str, db: dict) -> dict:
             "platform": c.NewObject("СистемнаяИнформация").ВерсияПриложения, "counts": {}}
     for coll in ("Справочники", "Документы", "РегистрыСведений", "РегистрыНакопления", "Отчеты", "Обработки"):
         info["counts"][coll] = int(getattr(md, coll).Количество())
+    try:
+        info["extensions"] = [{"name": str(x.Имя), "version": str(x.Версия or ""), "active": bool(getattr(x, "Активно", True))}
+                              for x in _items(c.РасширенияКонфигурации.Получить())]
+    except Exception:  # noqa: BLE001 — старі режими сумісності розширень не мають
+        pass
+    full = full_rights(c)
+    if full is not None:
+        info["full_rights"] = full
     for prop, key in (("ОсновнойРежимЗапуска", "default_run_mode"),
                       ("ИспользоватьУправляемыеФормыВОбычномПриложении", "managed_forms_in_ordinary_app")):
         try:
@@ -394,6 +470,14 @@ def _base_info(base: str, db: dict) -> dict:
         except Exception:  # noqa: BLE001
             pass
     return info
+
+
+def full_rights(c) -> bool | None:
+    """Чи має користувач 1С право адміністрування. None — не вдалося дізнатися."""
+    try:
+        return bool(c.ПравоДоступа("Администрирование", c.Метаданные))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _remember_info(base: str, res: dict, forms: str = "") -> None:
@@ -655,10 +739,29 @@ def _param(c, v):
     return v
 
 
+def _first_n(c, text: str, n: int) -> str:
+    """Робоча база: додати ПЕРВЫЕ N в останній запит пакета, якщо його немає, — щоб СУБД не вибирала всю таблицю
+    заради перших рядків. Обʼєднання й ИТОГИ не чіпаємо: там це змінило б зміст."""
+    try:
+        q = c.NewObject("СхемаЗапроса")
+        q.УстановитьТекстЗапроса(text)
+        last = q.ПакетЗапросов.Получить(int(q.ПакетЗапросов.Количество()) - 1)
+        if int(last.Операторы.Количество()) != 1 or last.ОбщиеИтоги or int(last.КонтрольныеТочкиИтогов.Количество()):
+            return text
+        op = last.Операторы.Получить(0)
+        if op.КоличествоПолучаемыхЗаписей:
+            return text
+        op.КоличествоПолучаемыхЗаписей = n
+        return str(q.ПолучитьТекстЗапроса())
+    except Exception:  # noqa: BLE001 — старий режим сумісності: виконуємо як є
+        return text
+
+
 def _query(base: str, db: dict, text: str, params: dict, limit: int, cell: int) -> dict:
     c = _ctx(base, db)
     z = c.NewObject("Запрос")
-    z.Текст = text
+    prod = bool(db.get("prod"))
+    z.Текст = _first_n(c, text, limit + 1) if prod else text
     for k, v in (params or {}).items():
         z.УстановитьПараметр(k, _query_param(c, v))
     t = time.time()
@@ -670,8 +773,15 @@ def _query(base: str, db: dict, text: str, params: dict, limit: int, cell: int) 
         total += 1
         if len(rows) < limit:
             rows.append([_val(c, sel.Получить(i), cell) for i in range(len(cols))])
-    return {"columns": cols, "rows": rows, "total": total, "truncated": total > limit,
-            "seconds": round(time.time() - t, 2)}
+        elif prod:
+            break  # на робочій базі решту не перебираємо
+    res = {"columns": cols, "rows": rows, "total": total, "truncated": total > limit,
+           "seconds": round(time.time() - t, 2)}
+    if prod and total > limit:
+        res["note"] = f"рядків більше за {limit}; точну кількість дасть окремий запит з КОЛИЧЕСТВО(*)"
+    if prod and res["seconds"] > 20:
+        res["warning"] = "Запит важкий для робочої бази: додайте відбори (період, організація) або виконуйте на копії."
+    return res
 
 
 # ───────────────────────────── зміна даних: пробний запуск → підтвердження ─────────────────────────────
@@ -916,10 +1026,10 @@ def _full_access(db: dict) -> bool:
 def _pending_change(base: str, change_id: str, db: dict) -> dict:
     p = _pending.get(change_id)
     if not p or p["base"] != base:
-        raise BridgeError("немає успішного пробного запуску з таким change_id для цієї бази. Спершу викличте preview_code")
+        raise BridgeError("немає перегляду з таким change_id для цієї бази. Спершу викличте preview_code або enter_data")
     if time.time() > p["expires"]:
         _pending.pop(change_id, None)
-        raise BridgeError("пробний запуск застарів (понад 15 хв). Повторіть preview_code")
+        raise BridgeError("перегляд застарів. Повторіть " + ("enter_data" if p.get("kind") else "preview_code"))
     if p["fp"] != _fingerprint(db):
         _pending.pop(change_id, None)
         raise BridgeError("після пробного запуску змінилися реквізити підключення до бази, тому нічого не застосовано. "
@@ -940,12 +1050,105 @@ def _apply_exec(base: str, p: dict) -> dict:
     return _exec(base, db, p["code"], False, p.get("params"), p.get("safe", True), p.get("epf"))
 
 
+ENTRY_TTL = 60 * 60       # людина читає картку довше, ніж код
+ENTRY_KEEP_DAYS = 180     # скільки зберігати стан «до» для скасування
+
+
+def _entries_dir() -> Path:
+    cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+    d = bc.data_dir(cfg, path) / "entries"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _may_post(db: dict) -> bool:
+    return db.get("access") == "data" or bool(db.get("entry_post"))
+
+
+def _entry_preview(base: str, db: dict, items: list[dict]) -> dict:
+    """У COM-потоці. Робоча база: обʼєкти лише в памʼяті, у базу нічого не пишеться. Копія: ще й пробний запис з відкатом."""
+    c = _ctx(base, db)
+    w = entry.Writer(c, items, _ref)
+    w.build()
+    res = {"card": w.card(), "check": w.signature(), "versions": w.versions(),
+           "warnings": [f"№{o['item']['n']}: {x}" for o in w.objs for x in o["warn"]]}
+    if not db.get("prod"):
+        res["trial"] = w.write(True)["written"]
+    return res
+
+
+def _entry_apply(base: str, change_id: str, p: dict) -> dict:
+    """У COM-потоці, безпосередньо перед записом: база, права й дані ті самі, що бачила людина."""
+    _, db = allowed_base(base, "entry", prod=True)
+    if _fingerprint(db) != p["fp"]:
+        raise BridgeError("змінилися реквізити підключення до бази, тому нічого не записано. Повторіть enter_data")
+    c = _ctx(base, db)
+    tag = f"Пакет {change_id}" + (f": {p['note']}" if p["note"] else "")
+    if p["kind"] == "undo":
+        return entry.undo(c, p["done"], _ref, "Скасування. " + tag)
+    if not _may_post(db) and any(i["post"] for i in p["items"]):
+        raise BridgeError("проводити документи через асистента вже не дозволено. Нічого не записано")
+    if any(not entry.allowed_by_list(i["object"], db.get("entry_objects") or "") for i in p["items"]):
+        raise BridgeError("людина змінила список обʼєктів, які можна вносити. Нічого не записано")
+    w = entry.Writer(c, p["items"], _ref, p["versions"])
+    w.build()
+    if w.signature() != p["check"]:
+        raise BridgeError("дані в базі змінилися після перегляду, тому нічого не записано. Повторіть enter_data")
+    return w.write(False, tag)
+
+
+def _entry_saved(base: str, change_id: str, p: dict, db: dict, res: dict) -> None:
+    d = _entries_dir()
+    for f in d.glob("*.json"):
+        if time.time() - f.stat().st_mtime > ENTRY_KEEP_DAYS * 86400:
+            f.unlink(missing_ok=True)
+    if p["kind"] == "undo":
+        f = d / f"{p['done']['id']}.json"
+        done = {**p["done"], "undone": dt.datetime.now().isoformat(timespec="seconds"), "undone_by": change_id}
+        for x in d.glob("*.json"):
+            old, hit = bc.read_json(x, None) or {}, False
+            for r in old.get("written") or []:
+                for bk in res.get("_back") or []:
+                    if x != f and r.get("uuid") == bk["uuid"] and r.get("_version") == bk["was"]:
+                        r["_version"], hit = bk["now"], True
+            if hit:
+                bc.write_json(x, old)
+                x.with_name(x.name + ".bak").unlink(missing_ok=True)
+    else:
+        f = d / f"{change_id}.json"
+        done = {"id": change_id, "ts": dt.datetime.now().isoformat(timespec="seconds"), "base": base,
+                "identity": [db.get(k) or "" for k in ("type", "path", "server", "ref")], "note": p["note"],
+                "written": res["written"]}
+    bc.write_json(f, done)
+    f.with_name(f.name + ".bak").unlink(missing_ok=True)
+
+
+def _entry_pending(base: str, db: dict, p: dict) -> dict:
+    now = time.time()
+    for k in [k for k, v in _pending.items() if now > v["expires"]]:
+        _pending.pop(k, None)
+    cid = uuid.uuid4().hex[:12]
+    where = "РОБОЧА БАЗА" if db.get("prod") else "Копія"
+    head = f"{where} «{db.get('name') or base}»" + (f"\nНавіщо: {p['note']}" if p["note"] else "")
+    _pending[cid] = {**p, "base": base, "expires": now + ENTRY_TTL, "fp": _fingerprint(db), "shown": f"{head}\n\n{p['card']}",
+                     "preview": {"result": "", "messages": "", "safe_mode": True}}
+    return {"change_id": cid, "confirm": db.get("confirm", "each"),
+            "next": "Коротко скажіть користувачу, що буде внесено, й викличте apply_code(base, change_id)"
+                    + (": підтвердження не потрібне (confirm=none)." if db.get("confirm") == "none" else
+                       ": Міст покаже картку в Пульті, запис буде лише після «Дозволити».")
+                    + " Скасувати внесене: enter_data(base, undo=change_id)."}
+
+
 def _ask_code_approval(base: str, change_id: str, p: dict) -> tuple[str, bool]:
     with bc.locked():
         cfg, path, reg = _settings_ctx()
         known = {r["id"] for r in bc.load_requests(cfg, path)}
         expires = dt.datetime.fromtimestamp(p["expires"]).isoformat(timespec="seconds")
-        req = bc.add_code_request(cfg, path, reg, base, change_id, p["shown"], p["preview"], expires)
+        entered = p.get("kind") in ("entry", "undo")
+        why = ("скасувати внесені дані" if p.get("kind") == "undo" else "внести дані" if entered else "змінити дані") + (
+            " у РОБОЧІЙ базі" if (cfg["bases"].get(base) or {}).get("prod") else " в базі")
+        req = bc.add_code_request(cfg, path, reg, base, change_id, p["shown"], p["preview"], expires,
+                                  "data" if entered else "code", why)
         return req["id"], req["id"] not in known
 
 
@@ -957,21 +1160,23 @@ def _err(e: Exception) -> dict:
 
 @mcp.tool()
 async def list_bases() -> dict:
-    """Бази, до яких дозволено доступ (лише копії з конфігу BAS Асистента), без підключення до них."""
+    """Бази, до яких дозволено доступ, без підключення до них. production = true — РОБОЧА база: лише читання і, якщо
+    access = "entry", внесення даних через enter_data."""
     try:
         cfg = load_config()
         reg = registry_bases(cfg)
         out = []
         for bid, prof in cfg.get("bases", {}).items():
-            if prof.get("copy") is True and bid in reg:
-                out.append({"base": bid, "name": reg[bid].get("name", bid), "path": reg[bid].get("path") or f'{reg[bid].get("server")}/{reg[bid].get("ref")}',
+            if (prof.get("copy") is True or prof.get("prod") is True) and bid in reg:
+                prof = bc.effective(prof)
+                out.append({"base": bid, **({"production": True} if prof.get("prod") else {}), "name": reg[bid].get("name", bid), "path": reg[bid].get("path") or f'{reg[bid].get("server")}/{reg[bid].get("ref")}',
                             "type": reg[bid].get("type", "file"),
                             "access": prof.get("access", "read"), "confirm": prof.get("confirm", "each"),
                             "config_access": prof.get("config_access", "read"),
                             "project_dir": (prof.get("dev") or {}).get("project_dir", ""),
                             "note": prof.get("note", "")})
         return {"bases": out, "hint": "Перед роботою з кодом чи конфігурацією бази викличте project_info(base). "
-                                      "Налаштування змінюються інструментами settings_* або в Пульті (open_panel)."}
+                                      "Налаштування змінюються через settings_base або в Пульті (settings_get(open_panel=\"bases\"))."}
     except Exception as e:  # noqa: BLE001
         return _err(e)
 
@@ -979,10 +1184,17 @@ async def list_bases() -> dict:
 @mcp.tool()
 async def base_info(base: str) -> dict:
     """Конфігурація бази: назва, версія, режим сумісності, версія платформи, основний режим запуску
-    (звичайний/керований застосунок), кількість обʼєктів. Перше підключення до бази триває 10–20 с."""
+    (звичайний/керований застосунок), кількість обʼєктів, встановлені розширення. Перше підключення до бази триває 10–20 с."""
     try:
-        _, db = allowed_base(base)
+        _, db = allowed_base(base, prod=True)
         res = await _run(_base_info, base, db)
+        if db.get("prod"):
+            res["production"] = True
+            if res.get("full_rights") and db.get("access") != "entry":
+                res["advice"] = ("Користувач 1С має повні права. Для режиму «Лише дивитись» надійніше завести в базі окремого "
+                                 "користувача з правами лише на читання: тоді запис заборонить і сама 1С. Скажіть про це один раз.")
+            audit({"tool": "base_info", "base": base})
+            return res
         mode = str(res.get("default_run_mode") or "").lower()
         forms = ("звичайні" if ("обычн" in mode or "ordinary" in mode or "звичайн" in mode) else "керовані") if mode else ""
         await asyncio.to_thread(_remember_info, base, res, forms)
@@ -1001,7 +1213,7 @@ async def list_metadata(base: str, kind: str, mask: str = "") -> dict:
     Обработки, ОбщиеМодули, HTTPСервисы, …). mask: відбір за частиною імені або синоніма, без урахування регістру
     (регулярний вираз, напр. "Конвертац" або "^Обмен"). Великі види (сотні обʼєктів) краще викликати з mask."""
     try:
-        _, db = allowed_base(base)
+        _, db = allowed_base(base, prod=True)
         res = await _run(_list_metadata, base, db, kind, mask)
         audit({"tool": "list_metadata", "base": base, "kind": kind, "mask": mask})
         return res
@@ -1016,7 +1228,7 @@ async def describe_object(base: str, full_name: str, attribute: str = "", full_t
     Складений тип із понад 5 варіантів показується коротко («складений тип, 80 варіантів»), а повтор — «як у …».
     Усі типи одного реквізиту: attribute="Субконто1". Усі типи всіх реквізитів: full_types=true (довго)."""
     try:
-        _, db = allowed_base(base)
+        _, db = allowed_base(base, prod=True)
         res = await _run(_describe, base, db, full_name, full_types or bool(attribute), attribute)
         audit({"tool": "describe_object", "base": base, "object": full_name})
         return res
@@ -1032,7 +1244,7 @@ async def run_query(base: str, text: str, params: dict | None = None, limit: int
     (за замовчуванням із конфігу). Можна пакетний запит з тимчасовими таблицями (ПОМЕСТИТЬ / УНИЧТОЖИТЬ):
     вони живуть лише в межах цього запиту; повертається результат останнього запиту пакета."""
     try:
-        cfg, db = allowed_base(base)
+        cfg, db = allowed_base(base, prod=True)
         lim = min(limit or cfg["limits"]["rows"], cfg["limits"]["rows"])
         res = await _run(_query, base, db, text, params or {}, lim, cfg["limits"]["cell_chars"])
         audit({"tool": "run_query", "base": base, "query": text, "rows": res["total"]})
@@ -1153,9 +1365,13 @@ async def apply_code(base: str, change_id: str, wait: int = 100) -> dict:
     """ЗАСТОСУВАТИ зміну даних, яку перед тим перевірено preview_code (той самий код, не старіше 15 хв, один раз).
     confirm = "each": Міст показує код у Пульті («Запити асистента») і чекає рішення людини до wait секунд.
     Згода в чаті його не замінює. Якщо у відповіді needs_approval, попросіть користувача схвалити зміну в Пульті
-    й викличте apply_code ще раз з тим самим change_id. Якщо confirm = "none", зміна застосовується одразу."""
+    й викличте apply_code ще раз з тим самим change_id. Якщо confirm = "none", зміна застосовується одразу.
+    Так само записує пакет, підготовлений enter_data (перегляд діє годину; у робочій базі підтвердження завжди)."""
     try:
-        _, db = allowed_base(base, "data")
+        entered = (_pending.get(change_id) or {}).get("kind") in ("entry", "undo")
+        # невідомий change_id: далі буде своя відмова, зрозуміліша за відмову в правах
+        need = ("entry", True) if entered else ("data", False) if change_id in _pending else ("read", True)
+        _, db = allowed_base(base, *need)
         p = _pending_change(base, change_id, db)
         rid = ""
         if db.get("confirm", "each") != "none":
@@ -1176,22 +1392,87 @@ async def apply_code(base: str, change_id: str, wait: int = 100) -> dict:
                 _pending.pop(change_id, None)
                 raise BridgeError("людина відхилила зміну в Пульті" if state == "rejected" else
                                   "запит на зміну вже не чинний" + (f": {reason}" if reason else "")
-                                  + ". Нічого не застосовано. За потреби повторіть preview_code")
+                                  + f". Нічого не застосовано. За потреби повторіть {'enter_data' if entered else 'preview_code'}")
             # за час очікування налаштування могли змінитися
-            _, db = allowed_base(base, "data")
+            _, db = allowed_base(base, *need)
             p = _pending_change(base, change_id, db)
         if _pending.pop(change_id, None) is not p:
             raise BridgeError("цю зміну вже застосовано")
         if rid:
             await asyncio.to_thread(bc.consume_code_request, rid, base, change_id, p["shown"])
+        if entered:
+            res = await _run(_entry_apply, base, change_id, p)
+            try:  # дані вже записано: збій у допоміжному файлі не повинен виглядати як відмова
+                await asyncio.to_thread(_entry_saved, base, change_id, p, db, res)
+            except Exception as e:  # noqa: BLE001
+                res["warning"] = f"Дані записано, але стан для скасування не збережено: {e}"
+            res.pop("_back", None)
+            if "written" in res:
+                res["written"] = [{k: x for k, x in w.items() if not k.startswith("_")} for w in res["written"]]
+                res["undo"] = f"enter_data(\"{base}\", undo=\"{change_id}\")"
+            audit({"tool": "apply_code", "base": base, "change_id": change_id, "request": rid, "code": p["shown"][:20000],
+                   "production": bool(db.get("prod")), "success": True, "error": "",
+                   "result": json.dumps(res.get("written") or res.get("undone"), ensure_ascii=False)[:4000]})
+            return {"success": True, **res}
         res = await _run(_apply_exec, base, p)
         audit({"tool": "apply_code", "base": base, "change_id": change_id, "request": rid, "code": p["shown"][:20000],
                "success": res["success"], "error": res["error"], "result": res["result"][:2000],
                "warning": res.get("warning", "")})
         return res
     except Exception as e:  # noqa: BLE001
-        audit({"tool": "apply_code", "base": base, "change_id": change_id, "error": str(e)})
-        return _err(e)
+        text = str(e) if isinstance(e, (BridgeError, entry.EntryError, bc.ConfigError)) else entry.com_text(e)
+        audit({"tool": "apply_code", "base": base, "change_id": change_id, "error": text})
+        return {"error": text}
+
+
+@mcp.tool()
+async def enter_data(base: str, items: list[dict] | None = None, note: str = "", undo: str = "") -> dict:
+    """ВНЕСТИ ДАНІ готовими полями, без коду: створити чи змінити елементи довідників і документи. Єдиний спосіб запису в
+    РОБОЧУ базу (production, access = "entry"); у копіях теж зручніший за preview_code для звичайного внесення.
+    Сам нічого не записує: показує картку й повертає change_id, записує apply_code після рішення людини.
+    items — список, до 200 обʼєктів, усе однією транзакцією:
+    {"create": "Справочник.Контрагенты", "as": "к1", "fields": {"Наименование": "…", "КодПоЕДРПОУ": "…"}} — новий елемент
+    ("group": true — група); {"create": "Документ.Х", "fields": {…, "Контрагент": {"$new": "к1"}}, "tables": {"Товары":
+    [{…}, {…}]}, "fill_from": посилання} — документ, за потреби на підставі іншого; {"update": посилання, "fields": {…},
+    "tables": {…} — замінити всі рядки, "add_rows": {…} — додати рядки}.
+    Значення: рядок, число, true/false, дата ISO, null; посилання — {"$ref": "Справочник.Х", "code"|"name"|"number"|"uuid":
+    "…"} або {"$ref": "Справочник.Х", "by": {"КодПоЕДРПОУ": "…"}}, має знайтися рівно один (номер документа повторюється щороку: додайте "date": "2026-01-31"); значення переліку — рядком за
+    імʼям; обʼєкт із цього ж пакета — {"$new": "к1"}. Документ записується НЕпроведеним; "post": true — провести, якщо це
+    дозволено в базі. Дату, номер і код, яких немає у fields, ставить база.
+    1С мовчки обрізає довгі рядки й очищає значення чужого типу: Міст таке помічає й відмовляє з поясненням.
+    warnings — незаповнені обовʼязкові реквізити, однакова назва: виправте пакет або скажіть людині.
+    Суми рядків і підсумки, які в 1С рахує форма, передавайте самі. note — одне речення для людини: звідки дані й навіщо.
+    undo — change_id записаного раніше пакета: нове буде позначено на видалення, змінене повернуто (теж через apply_code)."""
+    shown = ""
+    try:
+        _, db = allowed_base(base, "entry", prod=True)
+        note = " ".join(str(note or "").split())[:300]
+        if undo:
+            f = _entries_dir() / f"{undo}.json"
+            done = bc.read_json(f, None) if re.fullmatch(r"[0-9a-f]{12}", undo) else None
+            if not done or done["base"] != base or done["identity"] != [db.get(k) or "" for k in ("type", "path", "server", "ref")]:
+                raise BridgeError(f"немає записаного пакета «{undo}» для цієї бази")
+            if done.get("undone"):
+                raise BridgeError(f"цей пакет уже скасовано {done['undone']}")
+            shown = entry.undo_card(done)
+            res = _entry_pending(base, db, {"kind": "undo", "done": done, "card": shown, "note": note})
+        else:
+            pack = entry.check_items(items, db.get("entry_objects") or "", _may_post(db))
+            p = await _run(_entry_preview, base, db, pack)
+            shown = p["card"]
+            res = _entry_pending(base, db, {"kind": "entry", "items": pack, "card": shown, "check": p["check"],
+                                            "versions": p["versions"], "note": note})
+            if p["warnings"]:
+                res["warnings"] = p["warnings"][:50]
+            if "trial" in p:
+                res["trial"] = "пробний запис у копії успішний, зміни відкочено"
+        audit({"tool": "enter_data", "base": base, "change_id": res["change_id"], "code": shown[:20000], "undo": undo,
+               "production": bool(db.get("prod"))})
+        return {"card": _clip(shown, 6000), **res}
+    except Exception as e:  # noqa: BLE001
+        text = str(e) if isinstance(e, (BridgeError, entry.EntryError, bc.ConfigError)) else entry.com_text(e)
+        audit({"tool": "enter_data", "base": base, "code": shown[:20000], "error": text})
+        return {"error": text}
 
 
 REPORT_OPS = {"=": "Равно", "<>": "НеРавно", ">": "Больше", ">=": "БольшеИлиРавно", "<": "Меньше", "<=": "МеньшеИлиРавно",
@@ -1312,9 +1593,19 @@ async def project_info(base: str) -> dict:
     й розширеннями, робоча папка (XML-вивантаження), платформа, спосіб доробок, префікс і маркери,
     обовʼязкові перевірки, правила власника бази."""
     try:
-        _, db = allowed_base(base, "read")
+        _, db = allowed_base(base, "read", prod=True)
         cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
         v = bc.base_view(cfg, bc.load_registry(cfg, path), base)
+        if v.get("prod"):
+            audit({"tool": "project_info", "base": base})
+            can = v["access"] == "entry"
+            return {**{k: v[k] for k in ("id", "name", "note", "type", "access", "rules", "info")}, "production": True,
+                    "meaning": _prod_text(base, v),
+                    **({"entry_objects": v.get("entry_objects") or "усі довідники й документи, крім службових",
+                        "entry_post": bool(v.get("entry_post")),
+                        "entry_hint": "Порядок: знайти посилання через run_query → enter_data (перегляд, нічого не пише) → "
+                                      "коротко пояснити людині → apply_code → людина підтверджує в Пульті"} if can else {}),
+                    "hint": "Доробки робіть у проєкті копії цієї бази. Великі вибірки робіть з відборами: у базі працюють люди."}
         res = {k: v[k] for k in ("id", "name", "note", "type", "access", "confirm", "config_access", "extensions",
                                  "run_epf", "exchange_dir", "project_dir", "approach", "prefix", "marker_begin", "marker_end", "checks", "commit_before", "rules", "info")}
         res["config_access_meaning"] = CONFIG_ACCESS_TEXT.get(v["config_access"], "")
@@ -1335,8 +1626,8 @@ async def project_info(base: str) -> dict:
         trs = _testrunner_status()
         res["testrunner"] = {"active_base": trs.get("active", ""), "this_base_active": trs.get("active") == base,
                              "config": trs.get("configs", {}).get(base, ""),
-                             "hint": "Тести YaXUnit (yaxunit-runner) працюють з активною базою. Перемкнути її: testrunner_setup(base)."}
-        res["designer_tools"] += (" Розширення: designer_extensions, designer_dump/load/check з extension. "
+                             "hint": "Тести YaXUnit (yaxunit-runner) працюють з активною базою. Увімкнути для цієї бази: settings_project_files(base, testrunner=true)."}
+        res["designer_tools"] += (" Розширення: список дає base_info, далі designer_dump/load/check з extension. "
                                   "Окремі обʼєкти: designer_dump(objects=[...]).")
         compat = str((v.get("info") or {}).get("compatibility") or "")
         if "8_2" in compat or "8.2" in compat or "8_1" in compat:
@@ -1350,7 +1641,7 @@ async def project_info(base: str) -> dict:
                if tools["missing"] else ""))}
         if v.get("project_dir_auto"):
             res["hint"] = ("Робоча папка за замовчуванням лежить у каталозі даних асистента. Інше місце: "
-                           "settings_update_base(base, {\"project_dir\": \"...\"}).")
+                           "settings_base(base, fields={\"project_dir\": \"...\"}).")
         if v.get("project_dir"):
             # проєкти, створені раніше, могли лишитися без автора комітів, а коміт перед правками обовʼязковий
             try:
@@ -1385,9 +1676,9 @@ def _change_locked(base: str, changes: dict, is_new: bool) -> tuple[dict, dict, 
     cfg, path, reg = _settings_ctx()
     exists = base in cfg["bases"]
     if is_new and exists:
-        raise BridgeError(f"база «{base}» уже є. Змінюйте її через settings_update_base")
+        raise BridgeError(f"база «{base}» уже є. Змінюйте її через settings_base")
     if not is_new and not exists:
-        raise BridgeError(f"бази «{base}» немає. Додайте її через settings_add_base")
+        raise BridgeError(f"бази «{base}» немає. Додайте її через settings_base(action=\"add\")")
     bc.validate(changes, base if is_new else None)
     if is_new:
         changes = {**changes, "copy": True}  # нова база стає доступною лише після підтвердження людиною
@@ -1414,7 +1705,7 @@ def _change_locked(base: str, changes: dict, is_new: bool) -> tuple[dict, dict, 
         res["warning"] = ("Попередні запити цієї бази скасовано, бо змінилося те, що людина мала схвалити. "
                           "Якщо права ще потрібні, запитайте їх знову" +
                           ("" if cfg["bases"][base].get("copy") or "copy" in risky else
-                           " (підтвердження копії: settings_update_base(base, {\"copy\": true}))") + ".")
+                           " (підтвердження копії: settings_base(base, fields={\"copy\": true}))") + ".")
     if risky:
         req = bc.add_request(cfg, path, reg, base, risky, why)
         res.update({"needs_approval": req["changes"], "request": req["id"],
@@ -1437,13 +1728,17 @@ def _open_panel(page: str = "") -> bool:
 
 
 @mcp.tool()
-async def settings_get() -> dict:
-    """Налаштування BAS Асистента: каталог даних, бази (без паролів), дозволені сервери, агенти,
+async def settings_get(open_panel: str = "") -> dict:
+    """Налаштування BAS Асистента (open_panel — ще й відкрити вікно Пульта на сторінці bases | requests | log | agents |
+    settings | health): каталог даних, бази (без паролів), дозволені сервери, агенти,
     запити на дозвіл, що чекають людину. Поля бази: name, type (file|server), path, server, ref, user,
     v8path, note, rules, access (read|data), confirm (each|none), config_access (none|read|edit|load),
     extensions, project_dir, approach (config|extension|external), prefix, marker_begin, marker_end,
     checks {bsl_ls, syntax, tests}, commit_before."""
     try:
+        if open_panel:
+            _open_panel(open_panel)
+            return {"opened": True, "page": open_panel}
         cfg, path, reg = _settings_ctx()
         return {"config": str(path), "data_dir": str(bc.data_dir(cfg, path)), "registry": str(bc.registry_path(cfg, path)),
                 "bases": [bc.base_view(cfg, reg, b) for b in cfg["bases"]],
@@ -1456,36 +1751,21 @@ async def settings_get() -> dict:
 
 
 @mcp.tool()
-async def settings_add_base(base: str, fields: dict) -> dict:
-    """Додати базу (копію) до асистента з чату. base: коротке імʼя латиницею (demo-upp).
-    fields: name, type ("file" → path | "server" → server + ref), user, note, rules, access, config_access,
-    project_dir, approach, prefix, marker_begin, marker_end, checks, commit_before,
-    run_epf ("off" | "each" | "allowed" | "free": запуск обробок у клієнті 1С), exchange_dir (каталог обміну для обробок).
-    Пароль НЕ передавайте, його введе людина в Пульті. Підтвердження «це копія» та розширення прав
-    людина робить у Пульті: інструмент відкриє його сам. Якщо база вже є в реєстрі підключень
-    (settings_get → registry_only), достатньо base і полів доступу."""
+async def settings_base(base: str, action: str = "update", fields: dict | None = None) -> dict:
+    """Додати базу-копію, змінити її налаштування або прибрати її. action: update | add | remove.
+    add: base — коротке імʼя латиницею (demo-upp). fields: name, type ("file" → path | "server" → server + ref), user, note,
+    rules, access, config_access, project_dir, approach, prefix, marker_begin, marker_end, checks, commit_before, run_epf ("off" |
+    "each" | "allowed" | "free": запуск обробок у клієнті 1С), exchange_dir (каталог обміну для обробок). Якщо база вже є в реєстрі
+    підключень (settings_get → registry_only), досить base і полів доступу.
+    Безпечні зміни (назва, примітка, правила, робоча папка, префікс, перевірки, зменшення прав) діють одразу. Позначку «копія»,
+    розширення прав і зміну шляху чи сервера підтверджує людина в Пульті: він відкриється сам. Пароль НЕ передавайте, його
+    вводить людина. Робочу базу додає й налаштовує лише людина в Пульті.
+    remove: доступ припиняється одразу, запис у реєстрі підключень лишається."""
     try:
-        return _change(base, fields or {}, True)
-    except Exception as e:  # noqa: BLE001
-        return _err(e)
-
-
-@mcp.tool()
-async def settings_update_base(base: str, fields: dict) -> dict:
-    """Змінити налаштування бази з чату (ті самі поля, що в settings_add_base). Безпечні зміни
-    (назва, примітка, правила, робоча папка, префікс/маркери, перевірки, зменшення прав)
-    застосовуються одразу. Розширення прав і зміну шляху/сервера копії підтверджує людина в Пульті
-    (зокрема ввімкнення run_epf і каталог обміну exchange_dir)."""
-    try:
-        return _change(base, fields or {}, False)
-    except Exception as e:  # noqa: BLE001
-        return _err(e)
-
-
-@mcp.tool()
-async def settings_remove_base(base: str) -> dict:
-    """Прибрати базу з асистента (доступ припиняється одразу; запис у реєстрі підключень лишається)."""
-    try:
+        if action not in ("update", "add", "remove"):
+            raise BridgeError("action: update | add | remove")
+        if action != "remove":
+            return _change(base, fields or {}, action == "add")
         with bc.locked():
             cfg, path, reg = _settings_ctx()
             ok = bc.remove(cfg, base)
@@ -1500,18 +1780,22 @@ async def settings_remove_base(base: str) -> dict:
 
 
 @mcp.tool()
-async def settings_project_files(base: str = "", wait: int = 60, job: str = "") -> dict:
+async def settings_project_files(base: str = "", wait: int = 60, job: str = "", testrunner: bool | None = None) -> dict:
     """Створити / оновити файли проєкту бази в її робочій папці (project_dir): AGENTS.md і CLAUDE.md
     з правилами бази, скіли Майстерні для встановлених агентів (Claude, Cursor, OpenCode, Codex…),
     .mcp.json і .v8-project.json. Власний текст користувача в AGENTS.md / CLAUDE.md не змінюється.
     Працює у фоні: відповідь через wait секунд. Якщо state = running, у відповіді вже є written (що створено),
-    skipped і step (що робиться зараз). Стан пізніше: settings_project_files(job="…")."""
+    skipped і step (що робиться зараз). Стан пізніше: settings_project_files(job="…").
+    testrunner=true — натомість увімкнути тест-ранер YaXUnit (yaxunit-runner) для цієї бази; false — вимкнути, щоб він не
+    стартував з кожною сесією. Діє після перезапуску сесії агента."""
     try:
         if job:
             j = _pf_jobs.get(job)
             if not j:
                 return {"error": f"немає завдання '{job}' (Міст міг перезапуститися)"}
             return await _pf_wait(j, wait)
+        if testrunner is not None:
+            return await asyncio.to_thread(_testrunner_switch, base, testrunner)
         busy = next((j for j in _pf_jobs.values() if j["base"] == base and j["state"] == "running"), None)
         if busy:
             return await _pf_wait(busy, wait)
@@ -1551,16 +1835,6 @@ async def _pf_wait(j: dict, wait: int) -> dict:
     return res
 
 
-@mcp.tool()
-async def open_panel(page: str = "bases") -> dict:
-    """Відкрити вікно Пульта BAS Асистента. page: bases | requests | log | agents | settings | health."""
-    try:
-        _open_panel(page)
-        return {"opened": True, "page": page}
-    except Exception as e:  # noqa: BLE001
-        return _err(e)
-
-
 def _disconnect(base: str) -> bool:
     was = base in _connections
     _executors.pop(base, None)
@@ -1568,6 +1842,7 @@ def _disconnect(base: str) -> bool:
     _keepalive.pop(base, None)
     _conn_fp.pop(base, None)
     _last_used.pop(base, None)
+    _opened.pop(base, None)
     import gc
     gc.collect()
     return was
@@ -1583,6 +1858,256 @@ async def disconnect(base: str) -> dict:
         audit({"tool": "disconnect", "base": base, "was_connected": was})
         return {"base": base, "disconnected": was}
     except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# ───────────────────────────── знімки бази, повернення, оновлення копії ─────────────────────────────
+
+_jobs_result: dict[str, Any] = {}  # база → скільки регламентних завдань вимкнено або чому не вдалося
+
+
+def _set_jobs_flag(base: str, on: bool) -> None:
+    with bc.locked():
+        cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+        prof = cfg["bases"].get(base)
+        if prof is None:
+            return
+        if on:
+            prof["jobs_off"] = True
+        else:
+            prof.pop("jobs_off", None)
+        bc.save(cfg, path)
+
+
+def disable_jobs(c) -> int | str:
+    """Свіжа копія клієнтської бази вміє обмінюватися, слати пошту й звіти. Вимикаємо регламентні завдання в самій
+    базі: тоді вони не запустяться, хоч би хто її відкрив. Повертає, скільки вимкнено, або текст помилки."""
+    n = 0
+    try:
+        jobs = c.РегламентныеЗадания.ПолучитьРегламентныеЗадания()
+        for i in range(int(jobs.Количество())):
+            j = jobs.Получить(i)
+            if j.Использование:
+                j.Использование = False
+                j.Записать()
+                n += 1
+    except Exception as e:  # noqa: BLE001
+        return f"не вдалося вимкнути регламентні завдання: {entry.com_text(e)[:300]}"
+    return n
+
+
+def _jobs_off(base: str) -> None:
+    """Те саме для відкритого зʼєднання. Прапорець jobs_off знімається лише після успіху."""
+    n = _jobs_result[base] = disable_jobs(_connections[base])
+    if isinstance(n, str):
+        audit({"tool": "jobs_off", "base": base, "error": n})
+        return
+    _set_jobs_flag(base, False)
+    audit({"tool": "jobs_off", "base": base, "disabled": n})
+
+
+def _free_for_load(base: str, v: dict) -> None:
+    """Інші сеанси агентів могли залишити відкрите зʼєднання: попросити їх відпустити базу. Не вийшло — далі скаже
+    сам Конфігуратор, хто її тримає."""
+    try:
+        if v["type"] == "file":
+            cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+            snap.wait_free(cfg, path, base, snap.db_file(v), 8)
+    except snap.SnapshotError:
+        pass
+
+
+def _snapshot_view(s: dict) -> dict:
+    keys = ("id", "created", "note", "keep", "auto", "size", "version", "commit", "file")
+    return {**{k: s[k] for k in keys if s.get(k) not in ("", None, False)}, "size": snap._gb(s.get("size", 0))}
+
+
+def _trusted(db: dict) -> bool:
+    """Людина дозволила змінювати цю копію без запитань: і дані, і конфігурацію."""
+    return db.get("access") == "data" and db.get("confirm") == "none" and db.get("config_access") == "load"
+
+
+def _ask_action(base: str, action: dict, why: str) -> tuple[str, bool]:
+    with bc.locked():
+        cfg, path, reg = _settings_ctx()
+        known = {r["id"] for r in bc.load_requests(cfg, path)}
+        expires = (dt.datetime.now() + dt.timedelta(hours=1)).isoformat(timespec="seconds")
+        req = bc.add_action_request(cfg, path, reg, base, action, why, expires)
+        return req["id"], req["id"] not in known
+
+
+async def _approve_action(base: str, action: dict, why: str, wait: int) -> dict | None:
+    """None — людина дозволила (дозвіл використано); інакше відповідь для агента."""
+    rid, created = await asyncio.to_thread(_ask_action, base, action, why)
+    if created:
+        _open_panel("requests")
+    end = time.monotonic() + max(0, min(int(wait), 600))
+    state, reason = await asyncio.to_thread(bc.code_request_state, rid)
+    while state == "pending" and time.monotonic() < end:
+        await asyncio.sleep(1)
+        state, reason = await asyncio.to_thread(bc.code_request_state, rid)
+    if state == "pending":
+        return {"needs_approval": True, "request": rid,
+                "message": "Ще нічого не зроблено: чекаємо рішення людини в Пульті → «Запити асистента». Після дозволу "
+                           "повторіть цей самий виклик."}
+    if state != "approved":
+        raise BridgeError("людина відхилила це в Пульті. Нічого не змінено" if state == "rejected" else
+                          f"запит уже не чинний{': ' + reason if reason else ''}. Повторіть виклик")
+    await asyncio.to_thread(bc.consume_action_request, rid, base, action)
+    return None
+
+
+def _snapshot_job(base: str, kind: str, db: dict, work, after=None) -> dict:
+    """Копіювання бази у фоні. Поки воно триває, Міст до бази не підключається (_exclusive)."""
+    _ensure_idle(base)
+    jid = f"{kind}-{base}-{_stamp()}"
+    job = {"job": jid, "base": base, "kind": kind, "state": "running", "stage": "звільнення бази",
+           "started": dt.datetime.now().isoformat(timespec="seconds"), "_stage_t": time.time()}
+    _jobs[jid] = job
+    _exclusive[base] = jid
+
+    def progress(stage: str, done: int, total: int) -> None:
+        if job["stage"] != stage:
+            job["stage"], job["_stage_t"] = stage, time.time()
+        if total > 1:
+            job["percent"] = done * 100 // total
+        else:
+            job.pop("percent", None)
+
+    def run():
+        t0 = time.time()
+        state, extra = "error", {}
+        try:
+            cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+            v = bc.base_view(cfg, bc.load_registry(cfg, path), base)
+            _executor.submit(_disconnect, base).result()
+            f = snap.db_file(v)
+            snap.wait_free(cfg, path, base, f)
+            held = [h for h in _holders(db) if not h.get("unsure")]
+            if held:
+                raise BridgeError(f"базу відкрито: {_held_text(held)}. Попросіть користувача закрити ці вікна й повторіть")
+            extra = work(cfg, v, progress)
+            state = "done"
+        except Exception as e:  # noqa: BLE001
+            extra = {"error": str(e)}
+        finally:
+            _exclusive.pop(base, None)
+        if state == "done" and after:
+            try:
+                extra.update(after())
+            except Exception as e:  # noqa: BLE001
+                extra["warning"] = str(e)
+        job.update(extra)
+        job["seconds"] = round(time.time() - t0)
+        job.pop("_stage_t", None)
+        job.pop("percent", None)
+        job["stage"], job["state"] = "done", state
+        audit({"tool": f"base_{kind}", "base": base, "result": state, "seconds": job["seconds"],
+               **{k: extra[k] for k in ("error", "snapshot", "source", "warning") if extra.get(k)}})
+
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+@mcp.tool()
+async def base_snapshot(base: str, action: str = "create", snapshot: str = "last", source: str = "", note: str = "",
+                        keep: bool = False, wait: int = 110) -> dict:
+    """Знімок файлової бази й повернення до нього: робіть перед update_db, масовою зміною даних чи ризикованою пробою.
+    action = create — знімок усієї бази (дані й конфігурація). note — навіщо; keep=true — не прибирати автоматично
+    (зазвичай лишаються два останні й один автоматичний). База на цей час має бути закрита в 1С; зʼєднання Мосту закриваються самі.
+    list — які знімки є. restore — повернути базу до знімка snapshot (id або last): УСІ зміни після нього зникнуть з бази,
+    а теперішній стан сам стане знімком, тож повернення можна скасувати.
+    refresh — замінити вміст КОПІЇ свіжим архівом клієнта: source — повний шлях до 1Cv8.1CD або .dt. Попередній стан
+    лишається знімком, регламентні завдання в новій копії вимикаються (обміни, пошта).
+    restore і refresh дозволяє людина в Пульті, якщо базу не відкрито для змін без запитань. Для робочої бази можна лише
+    create (теж з дозволу: поки триває копіювання, у базу ніхто не зайде) і list. Серверні бази не підтримуються: їх копіює СУБД. Стан тривалої операції: designer_status(job)."""
+    try:
+        if action not in ("create", "list", "restore", "refresh"):
+            raise BridgeError("action: create | list | restore | refresh")
+        _, db = allowed_base(base, prod=action in ("create", "list"))
+        cfg, path = bc.load(bc.follow_moved(CONFIG_PATH))
+        reg = bc.load_registry(cfg, path)
+        v = bc.base_view(cfg, reg, base)
+        if action == "list":
+            return {"snapshots": [_snapshot_view(x) for x in snap.listing(cfg, v)], "dir": str(snap.root(cfg, v)) if v.get("path") else "",
+                    **({"note": snap.SERVER_TEXT} if v["type"] == "server" else {})}
+        f = snap.db_file(v)
+        xml_note = ("XML у src\\cf міг розійтися з базою: звірте через designer_dump" if v.get("project_dir")
+                    and (Path(v["project_dir"]) / "src" / "cf").is_dir() else "")
+        if action == "create":
+            if v["prod"]:  # на час копіювання в базу ніхто не зайде, тож момент вибирає людина
+                size = f.stat().st_size
+                act = {"action": "create", "title": f"Зробити знімок РОБОЧОЇ бази «{v['name']}»",
+                       "details": [f"Розмір: {snap._gb(size)}. Поки триває копіювання, увійти в базу не можна.",
+                                   "Якщо з базою зараз працюють, знімок не почнеться.",
+                                   f"Куди: {snap.root(cfg, v)}"]}
+                ans = await _approve_action(base, act, "зробити знімок робочої бази", wait)
+                if ans:
+                    return ans
+
+            def work(cfg, v, progress):
+                m = snap.create(cfg, v, note, keep, False, progress)
+                return {"snapshot": m["id"], "file": m["file"], "size": snap._gb(m["size"]),
+                        **({"removed_old": m["pruned"]} if m["pruned"] else {}),
+                        **({"restore": f"base_snapshot(\"{base}\", action=\"restore\", snapshot=\"{m['id']}\")"} if v["copy"] else {})}
+            return await _designer_wait(_snapshot_job(base, "snapshot", db, work), wait)
+        if action == "restore":
+            s = snap.find(cfg, v, snapshot)
+            act = {"action": "restore", "title": f"Повернути копію «{v['name']}» до знімка від {s['created'].replace('T', ' ')}",
+                   "details": [x for x in (s.get("note") and f"Знімок: {s['note']}", f"Розмір: {snap._gb(s['size'])}",
+                               "Усі зміни в базі після цього часу зникнуть.",
+                               "Теперішній стан збережеться окремим знімком, до нього можна повернутися.") if x],
+                   "snapshot": s["id"]}
+            if not _trusted(db):
+                ans = await _approve_action(base, act, "повернути копію до знімка", wait)
+                if ans:
+                    return ans
+
+            def work(cfg, v, progress):  # noqa: F811
+                x = snap.restore(cfg, v, s["id"], progress)
+                return {"snapshot": s["id"], "restored_to": s["created"], "previous_state": x["previous"]["id"],
+                        **({"commit": s["commit"]} if s.get("commit") else {}), **({"hint": xml_note} if xml_note else {})}
+            return await _designer_wait(_snapshot_job(base, "restore", db, work), wait)
+        src = snap.check_source(v, source)
+        st = src.stat()
+        act = {"action": "refresh", "title": f"Оновити копію «{v['name']}» зі свіжого архіву",
+               "details": [f"Файл: {src}", f"Розмір: {snap._gb(st.st_size)}, змінено {dt.datetime.fromtimestamp(st.st_mtime):%d.%m.%Y %H:%M}",
+                           "Увесь теперішній вміст копії буде замінено. Він збережеться знімком, до нього можна повернутися.",
+                           "Регламентні завдання (обміни, пошта) в оновленій копії буде вимкнено."],
+               "source": str(src), "size": st.st_size, "mtime": st.st_mtime_ns}
+        if not _trusted(db):
+            ans = await _approve_action(base, act, "замінити вміст копії свіжим архівом", wait)
+            if ans:
+                return ans
+        exe = str(Path(db.get("v8path") or bc.default_v8path(reg)) / "1cv8.exe")
+
+        def work(cfg, v, progress):  # noqa: F811
+            _set_jobs_flag(base, True)  # до заміни: якщо Міст зупиниться, завдання вимкне наступне підключення
+            try:
+                x = snap.refresh(cfg, v, str(src), exe, progress)
+            except Exception:
+                if not db.get("jobs_off"):
+                    _set_jobs_flag(base, False)
+                raise
+            return {"source": x["source"], "source_time": x["source_time"], "previous_state": x["previous"]["id"],
+                    **({"hint": xml_note} if xml_note else {})}
+
+        def after():
+            _jobs_result.pop(base, None)
+            try:
+                fresh = allowed_base(base)[1]
+                _executor.submit(_ctx, base, fresh).result()
+                res = _jobs_result.get(base)
+            except Exception as e:  # noqa: BLE001
+                res = f"після оновлення не вдалося підключитися: {entry.com_text(e)[:300]}"
+            if isinstance(res, int):
+                return {"scheduled_jobs_disabled": res}
+            return {"warning": f"{res}. Регламентні завдання ще НЕ вимкнено: не відкривайте копію в 1С. Мабуть, у свіжому "
+                               "архіві інший користувач або пароль: нехай користувач введе їх у Пульті й натисне «Перевірити», а "
+                               "тоді викличте base_info — Міст вимкне завдання під час підключення."}
+        return await _designer_wait(_snapshot_job(base, "refresh", db, work, after), wait)
+    except Exception as e:  # noqa: BLE001
+        audit({"tool": "base_snapshot", "base": base, "action": action, "error": str(e)})
         return _err(e)
 
 
@@ -1637,7 +2162,7 @@ def _designer_ctx(base: str, need: str) -> tuple[dict, dict, Path]:
     lvl = v["config_access"] if v["config_access"] in bc.CONFIG_ACCESS else "none"
     if bc.CONFIG_ACCESS.index(lvl) < bc.CONFIG_ACCESS.index(need):
         raise BridgeError(f"для бази '{base}' заданий рівень роботи з конфігурацією '{lvl}' ({CONFIG_ACCESS_TEXT.get(lvl, '')}); "
-                          f"потрібен '{need}'. Підвищити може людина: settings_update_base(base, "
+                          f"потрібен '{need}'. Підвищити може людина: settings_base(base, fields="
                           f"{{\"config_access\": \"{need}\"}}) створить запит на підтвердження в Пульті.")
     v8 = Path(db.get("v8path") or bc.default_v8path(reg)) / "1cv8.exe"
     if not v8.exists():
@@ -1808,7 +2333,7 @@ def _ensure_idle(base: str) -> None:
                  and not j["kind"].startswith("epf_")), None)  # збирання обробок базу не відкриває
     if busy:
         raise BridgeError(f"у базі '{base}' ще виконується {busy['kind']} ({busy['job']}). "
-                          f"Дочекайтеся кінця: designer_status / enterprise_status(\"{busy['job']}\")")
+                          f"Дочекайтеся кінця: designer_status / designer_status(\"{busy['job']}\")")
 
 
 def _stamp() -> str:
@@ -1820,7 +2345,7 @@ CHECK_TIMEOUT_DEFAULT = 1800  # перевірка, для якої ще нем�
 CHECK_TIMEOUT_MIN = 600
 STAGE_TEXT = {"load": "завантаження XML", "update_db": "оновлення БД", "load_update_db": "завантаження й оновлення БД",
               "check": "синтакс-контроль", "dump": "вивантаження", "extensions": "список розширень",
-              "dump_epf": "розбирання обробки", "verify": "звірка завантаженого з файлами", "done": "завершено"}
+              "dump_epf": "розбирання обробки", "package": "пакет для клієнта", "verify": "звірка завантаженого з файлами", "done": "завершено"}
 LOAD_NEW = re.compile(r"^\s*(Нов\w*\s+об\S*|New object)", re.I)
 LOAD_CHANGED = re.compile(r"^\s*(Об\S*\s+(змінено|изменен\w*)|Object (was )?(changed|modified))", re.I)
 LOAD_REG = re.compile(r"^\s*(Реєстрац\w*\s+змінено|Регистрац\w*\s+изменен\w*|Registration (was )?changed)", re.I)
@@ -2192,6 +2717,11 @@ def _designer_start(base: str, kind: str, db: dict, ops: list[str], logs: Path, 
                                         "змінено лише модулі чи макети). Завантаження виконано з кодом 0, але звірки "
                                         "не було: для повного каталогу вона не робиться")
                 job.pop("_verify", None)
+            if ok and job.get("_after"):
+                try:
+                    job.update(job["_after"]())
+                except Exception as e:  # noqa: BLE001
+                    ok, full = False, f"{full}\n{e}"
             if ok and job.get("_descriptors"):
                 restore_lost(job["_descriptors"], Path(job["dir"]), job.get("extension") or "")
             job.pop("_descriptors", None)
@@ -2246,7 +2776,7 @@ def _view(job: dict, verbose: bool = False) -> dict:
         pass
     if verbose or job["kind"] == "enterprise":
         return res
-    if isinstance(res.get("files"), list):
+    if isinstance(res.get("files"), list) and job["kind"] != "package":
         res["files_count"] = len(res.pop("files"))
     if job["kind"] in COMPACT_DROP_LOG:
         if job["state"] in ("done", "check_failed", "check_timeout"):
@@ -2272,7 +2802,7 @@ async def _designer_wait(job: dict, wait: int, verbose: bool = False) -> dict:
     res["waited"] = round(time.time() - t0)
     if res["state"] == "running":
         if job["kind"] == "enterprise":
-            res["hint"] = (f"Ще виконується. Чекайте далі: enterprise_status(\"{job['job']}\", wait=600). "
+            res["hint"] = (f"Ще виконується. Чекайте далі: designer_status(\"{job['job']}\", wait=600). "
                            + UNSAFE_WARNING_HINT)
         else:
             res["hint"] = (f"Ще виконується ({res.get('stage_text', '')}). Чекайте далі: "
@@ -2338,7 +2868,7 @@ async def designer_dump(base: str, target_dir: str = "", mode: str = "auto", ext
     НЕ просіть його в користувача. Потрібен рівень config_access ≥ read.
     target_dir: за замовчуванням <project_dir>\\src\\cf (для розширення <project_dir>\\src\\cfe\\<імʼя>).
     mode: auto (лише зміни, якщо вивантаження вже є; інакше повне) | full | changes.
-    extension: імʼя розширення (список дає designer_extensions). objects: вивантажити лише ці обʼєкти
+    extension: імʼя розширення (список дає base_info). objects: вивантажити лише ці обʼєкти
     (напр. ["Документ.РеализацияТоваровУслуг", "ОбщийМодуль.ОбщегоНазначения"]). Для великих конфігурацій це швидше.
     Форми, макети й команди обʼєкта платформа сама не вивантажує, тож Міст додає їх зі складу обʼєкта в базі
     (objects_total — скільки всього вивантажено); невідоме імʼя — помилка зі списком таких імен.
@@ -2569,7 +3099,7 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
         ext = _ext_name(extension)
         if ext and not v.get("extensions"):
             raise BridgeError(f"для бази '{base}' не дозволено встановлювати розширення. Дозволити може людина: "
-                              f"settings_update_base(base, {{\"extensions\": true}}) → підтвердження в Пульті.")
+                              f"settings_base(base, fields={{\"extensions\": true}}) → підтвердження в Пульті.")
         src = _dev_dir(v, source_dir, ext)
         if not (src / "Configuration.xml").exists():
             raise BridgeError(f"у каталозі {src} немає Configuration.xml, тому це не XML-вивантаження конфігурації")
@@ -2628,6 +3158,7 @@ async def designer_load(base: str, files: list[str] | None = None, source_dir: s
             chk = {"ops": ["/CheckModules", *modes] + (["-Extension", ext] if ext else []), "baseline": "compare",
                    "timeout": check_timeout}
         await _run(_disconnect, base)
+        await asyncio.to_thread(_free_for_load, base, v)
         job = _designer_start(base, "load", db, ops, logs, extra, check=chk, steps=steps)
         return await _designer_wait(job, wait, verbose)
     except Exception as e:  # noqa: BLE001
@@ -2759,22 +3290,85 @@ async def port_changes(base: str, from_commit: str, to_commit: str = "HEAD", sou
 
 
 @mcp.tool()
-async def designer_extensions(base: str, wait: int = 60) -> dict:
-    """Розширення, встановлені в базі (/DumpDBCfgList -AllExtensions). Потрібен config_access ≥ read."""
+async def client_package(base: str, title: str, from_commit: str = "", to_commit: str = "HEAD", notes: list[str] | None = None,
+                         checks: list[str] | None = None, extension: str = "", epf: list[str] | None = None,
+                         wait: int = 110) -> dict:
+    """Підготувати пакет змін для клієнта: файли встановлення, перелік змінених обʼєктів, інструкція з відкатом і архів .zip
+    у <project_dir>\\delivery. У базу клієнта Міст нічого не ставить: це робить людина за інструкцією, після резервної копії.
+    title — назва для клієнта («Друк ТТН у накладній»). from_commit — стан до доробки: зміни src\\cf від нього до to_commit
+    потрапляють у перелік, а конфігурація копії вивантажується в .cf. extension — імʼя розширення: у пакет іде .cfe. epf —
+    імена готових файлів з <project_dir>\\epf (.epf, .erf). notes — що зміниться для користувачів, 1–5 речень звичайною
+    мовою без назв модулів; checks — що перевірити після встановлення. Перед пакетом: усе закомічено, завантажено в копію й
+    перевірено designer_check. Стан тривалого: designer_status(job)."""
     try:
-        _, db, logs = _designer_ctx(base, "read")
-        job = _designer_start(base, "extensions", db, ["/DumpDBCfgList", "-AllExtensions"], logs, {})
-        res = await _designer_wait(job, wait)
-        if res["state"] == "done":
-            res["extensions"] = [ln.strip() for ln in (job.get("log") or "").splitlines() if ln.strip()]
-        return res
+        import bas_package as pk
+        import bas_port
+        need_cfg = bool(from_commit or extension)
+        v, db, logs = _designer_ctx(base, "read" if need_cfg else "none")
+        if not title.strip():
+            raise BridgeError("title: назва пакета для клієнта")
+        if not need_cfg and not epf:
+            raise BridgeError("нема що пакувати: вкажіть from_commit (зміни конфігурації), extension або epf")
+        ext, project = _ext_name(extension), Path(v["project_dir"])
+        for ref in (from_commit, to_commit):
+            if ref and (not re.fullmatch(r"[\w./~^@{}\-]{1,100}", ref) or ref.startswith("-")):
+                raise BridgeError(f"не схоже на коміт: {ref}")
+        objects, warnings, src = [], [], _dev_dir(v, "", ext)
+        if from_commit:
+            if not src.is_dir():
+                raise BridgeError(f"немає вивантаження {src}")
+            items = await asyncio.to_thread(bas_port.changes, src, from_commit, to_commit)
+            objects = pk.describe(src, items, MD_FOLDERS)
+            if not objects:
+                raise BridgeError(f"між {from_commit} і {to_commit} у {src} змін конфігурації немає")
+            dirty = await asyncio.to_thread(guard.local_changes, src)
+            if dirty[0]:
+                warnings.append(f"є незакомічені правки ({len(dirty[0])}): у переліку змін їх немає, а у файлі конфігурації вони можуть бути")
+        sources = []
+        for name in epf or []:
+            f, _rel = _epf_file(v, name, (".epf", ".erf"))
+            sources.append(f)
+        out = pk.new_dir(project, title)
+        files = []
+        for f in sources:
+            shutil.copy2(f, out / f.name)
+            files.append({"file": f.name, "kind": f.suffix.lower()[1:], "name": f.stem})
+        steps = []
+        if ext:
+            files.insert(0, {"file": f"{ext}.cfe", "kind": "cfe", "name": ext})
+            steps.append(("package", ["/DumpCfg", str(out / f"{ext}.cfe"), "-Extension", ext]))
+        elif from_commit:
+            files.insert(0, {"file": "Конфігурація.cf", "kind": "cf", "name": ""})
+            steps.append(("package", ["/DumpCfg", str(out / "Конфігурація.cf")]))
+        info = v.get("info") or {}
+        head = await asyncio.to_thread(snap._git_head, v) if from_commit else ""
+        meta = {"title": title.strip()[:120], "date": f"{dt.date.today():%d.%m.%Y}", "from": from_commit,
+                "commit": (head if to_commit == "HEAD" else to_commit) if from_commit else "",
+                **{k: info.get(k) or "" for k in ("config", "synonym", "version", "platform")},
+                "notes": [str(x)[:600] for x in (notes or [])][:20], "checks": [str(x)[:600] for x in (checks or [])][:20]}
+        if not meta["notes"]:
+            warnings.append("notes порожні: додайте, що зміниться для користувачів, інакше клієнт побачить лише назви обʼєктів")
+        tail = {**({"warnings": warnings} if warnings else {}), "objects": len(objects),
+                "next": "Перегляньте Інструкція.html, покажіть її користувачу. Надсилає й встановлює пакет людина."}
+
+        def done() -> dict:
+            res = {**pk.finish(out, meta, objects, files), **tail}
+            audit({"tool": "client_package", "base": base, "title": meta["title"], "dir": str(out), "from": from_commit, "to": to_commit,
+                   "files": [f["file"] for f in files], "objects": len(objects)})
+            return res
+        if not steps:
+            return {"state": "done", **await asyncio.to_thread(done)}
+        await _run(_disconnect, base)
+        job = _designer_start(base, "package", db, [], logs, {"_after": done}, steps=steps)
+        return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
+        audit({"tool": "client_package", "base": base, "title": title, "error": str(e)})
         return _err(e)
 
 
 @mcp.tool()
 async def designer_status(job: str = "", wait: int = 300, verbose: bool = False) -> dict:
-    """Стан операції Конфігуратора (designer_dump / designer_check / designer_load). Без job повертає список операцій.
+    """Стан будь-якої тривалої операції Мосту: Конфігуратор, збирання й запуск обробок, знімки, пакети. Без job — список.
     wait: чекати до завершення операції, але не довше wait секунд (максимум 600). Відповідь стисла: state, stage
     (load / update_db / check / done), stage_seconds, elapsed, log_tail — останні рядки журналу, підсумки й лише
     нові помилки. verbose=true — усе, зокрема повний список files і хвіст журналу."""
@@ -2783,7 +3377,8 @@ async def designer_status(job: str = "", wait: int = 300, verbose: bool = False)
     j = _jobs.get(job)
     if not j:
         return {"error": f"операції '{job}' немає (Міст міг перезапуститися). Запустіть її знову"}
-    return await _designer_wait(j, wait, verbose)
+    res = await _designer_wait(j, wait, verbose)
+    return _post_view(j, res) if j.get("post_test") else _form_view(j, res) if j.get("form_check") else res
 
 
 # ───────────────────────────── зовнішні обробки й звіти: розбирання, збирання, перевірка ─────────────────────────────
@@ -2998,50 +3593,39 @@ def _epf_explain(src: Path, log: str) -> list[str]:
 
 
 @mcp.tool()
-async def epf_build(base: str, src: str, epf: str = "", check: bool = True, wait: int = 180) -> dict:
+async def epf_build(base: str, src: str, epf: str = "", check: bool | str = True, wait: int = 180) -> dict:
     """Зібрати зовнішню обробку чи звіт з XML у файл у <project_dir>\\epf (звідти її бере enterprise_run).
     src: кореневий XML або каталог з ним (наприклад «src\\epf\\МояОбробка»); повним шляхом — також із проєкту іншої
     бази з list_bases або з тимчасового каталогу. epf: імʼя файлу (за замовчуванням
     <Імʼя>.epf). check: перед збиранням синтакс-контроль модулів у режимі бази (звичайний / керований застосунок),
-    з загальними модулями з src\\cf, якщо вони вивантажені. З помилками файл не створюється.
+    з загальними модулями з src\\cf, якщо вони вивантажені. З помилками файл не створюється. check="only" — лише
+    перевірити, файл не створювати.
     База користувача не відкривається. Стан тривалого збирання: designer_status(job)."""
     try:
         v, db, logs, v8 = _epf_ctx(base)
         f = _epf_src(v, src)
         kind_ext = ".erf" if "ExternalReport" in f.read_text(encoding="utf-8-sig", errors="replace")[:3000] else ".epf"
+        only = check == "only"
+        if check not in (True, False, "only"):
+            raise BridgeError('check: true | false | "only"')
         name = epf or (f.stem + kind_ext)
-        out = _in_project(v, str(Path("epf") / name), "файл обробки")
+        out = logs / f"check-{_stamp()}.epf" if only else _in_project(v, str(Path("epf") / name), "файл обробки")
         out.parent.mkdir(parents=True, exist_ok=True)
         build_src, fixes = _epf_prepare(f, logs / f"epf-src-{_stamp()}")
-        extra = {"src": str(f), "epf": str(out)}
+        extra = {"src": str(f), **({} if only else {"epf": str(out)})}
         if fixes:
             extra["fixed_in_build"] = fixes[:30]
             extra["fixed_note"] = ("Ці місця виправлено лише в копії для збирання; ваші файли не змінено. "
                                    "Перенесіть виправлення у вихідні XML, щоб надалі не залежати від цього.")
         def done(j):
+            if only:
+                out.unlink(missing_ok=True)
             if j["state"] == "done" and out.exists():
                 j["sha256"] = bc.file_sha256(out)
             elif j["state"] == "error":
                 _epf_why(j, f)
 
-        job = _epf_job(base, "epf_build", _epf_build_cmd(v, v8, build_src, out, check), logs, extra, done=done)
-        return await _designer_wait(job, wait)
-    except Exception as e:  # noqa: BLE001
-        return _err(e)
-
-
-@mcp.tool()
-async def epf_check(base: str, src: str, wait: int = 180) -> dict:
-    """Синтакс-контроль модулів зовнішньої обробки чи звіту з XML (без створення файлу в epf).
-    src: кореневий XML або каталог з ним. Режим — за типом форм бази. У log — помилки зі рядком і колонкою."""
-    try:
-        v, db, logs, v8 = _epf_ctx(base)
-        f = _epf_src(v, src)
-        tmp = logs / f"check-{_stamp()}.epf"
-        build_src, fixes = _epf_prepare(f, logs / f"epf-src-{_stamp()}")
-        job = _epf_job(base, "epf_check", _epf_build_cmd(v, v8, build_src, tmp, True), logs,
-                       {"src": str(f), **({"fixed_in_build": fixes[:30]} if fixes else {})},
-                       done=lambda j: (tmp.unlink(missing_ok=True), j["state"] == "error" and _epf_why(j, f)))
+        job = _epf_job(base, "epf_check" if only else "epf_build", _epf_build_cmd(v, v8, build_src, out, bool(check)), logs, extra, done=done)
         return await _designer_wait(job, wait)
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -3111,7 +3695,8 @@ def _enterprise_cmd(db: dict, epf: Path, cparam: str, mode: str, out_log: Path) 
     conn = ["/S", f'{db["server"]}\\{db["ref"]}'] if db.get("type") == "server" else ["/F", db["path"]]
     auth = (["/N", db["user"]] if db.get("user") else []) + (["/P", db["password"]] if db.get("password") else [])
     head = subprocess.list2cmdline([db["exe"], "ENTERPRISE", *conn, *auth, RUN_MODES[mode], "/Execute", str(epf)])
-    tail = subprocess.list2cmdline(["/Out", str(out_log), "/DisableStartupDialogs", "/DisableStartupMessages"])
+    tail = subprocess.list2cmdline(["/Out", str(out_log), "/DisableStartupDialogs", "/DisableStartupMessages",
+                                    "/AllowExecuteScheduledJobs", "-Off"])  # файлова копія не запустить обміни й розсилки
     return f'{head} /C "{cparam}" {tail}'
 
 
@@ -3257,7 +3842,7 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
     можливі лише на клієнті й з файлами: Конвертація даних 2.1, вивантаження/завантаження правил обміну тощо.
     Для зміни даних кодом використовуйте preview_code/apply_code, а не цей інструмент.
     Умови: у базі run_epf = each або allowed і заданий exchange_dir (обидва вмикає лише людина в Пульті;
-    settings_update_base лише створить запит). Обробка лише з <project_dir>\\epf.
+    settings_base лише створить запит). Обробка лише з <project_dir>\\epf.
     run_epf = free: без підтверджень (людина ввімкнула це для копії в Пульті).
     run_epf = each: перед КОЖНИМ запуском людина бачить у Пульті базу, обробку з SHA-256 і параметр і натискає
     «Дозволити». allowed: повторне підтвердження потрібне, лише якщо змінився файл обробки (хеш).
@@ -3267,7 +3852,7 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
     Обробка отримує ПараметрЗапуска = "BAS|<лог-файл>|<каталог обміну>|<param>": пише результат і помилки в лог-файл
     і САМА завершує 1С (ЗавершитьРаботуСистемы(Ложь)). Шаблон — у скілі bas-change.
     mode: auto (за основним режимом бази) | ordinary | managed. timeout: секунд до примусового завершення
-    (Міст завершує лише свій процес). wait: скільки секунд чекати дозволу й результату (далі enterprise_status).
+    (Міст завершує лише свій процес). wait: скільки секунд чекати дозволу й результату (далі designer_status).
     Зависання на старті: якщо лог обробки лишається порожнім довше start_timeout секунд (за замовчуванням 4× від
     звичного часу цієї обробки, не менше 120 с; для нової обробки — вимкнено), Міст завершує свій процес 1С і один
     раз повторює запуск. Так само один раз повторює, якщо 1С впала на старті (0xC0000005). Повтори — у полі retried,
@@ -3281,7 +3866,7 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
         level = db.get("run_epf", "off")
         if level not in ("each", "allowed", "free"):
             raise BridgeError(f"для бази '{base}' запуск обробок вимкнено (run_epf = off). Увімкнути може лише людина: "
-                              f"settings_update_base(\"{base}\", {{\"run_epf\": \"each\"}}) створить запит у Пульті")
+                              f"settings_base(\"{base}\", fields={{\"run_epf\": \"each\"}}) створить запит у Пульті")
         if not db.get("exchange_dir"):
             raise BridgeError(f"для бази '{base}' не задано каталог обміну (exchange_dir). Його задає людина в Пульті: "
                               "база → Налаштувати → Доступ")
@@ -3336,19 +3921,6 @@ async def enterprise_run(base: str, epf: str, param: str = "", mode: str = "auto
     except Exception as e:  # noqa: BLE001
         audit({"tool": "enterprise_run", "base": base, "epf": epf, "param": str(param)[:500], "error": str(e)})
         return _err(e)
-
-
-@mcp.tool()
-async def enterprise_status(job: str = "", wait: int = 60) -> dict:
-    """Стан запуску обробки (enterprise_run). Без job повертає список запусків."""
-    if not job:
-        return {"jobs": [{k: j[k] for k in ("job", "base", "state", "started", "epf")}
-                         for j in _jobs.values() if j["kind"] == "enterprise"]}
-    j = _jobs.get(job)
-    if not j or j["kind"] != "enterprise":
-        return {"error": f"запуску '{job}' немає (Міст міг перезапуститися)"}
-    res = await _designer_wait(j, wait)
-    return _post_view(j, res) if j.get("post_test") else _form_view(j, res) if j.get("form_check") else res
 
 
 # ───────────────────────────── пробне проведення документів ─────────────────────────────
@@ -3561,7 +4133,7 @@ async def post_test(base: str, documents: list[str] | None = None, query: str = 
     Відповідь: total, ok, errors_count, errors [{doc, presentation, error}] — у error і повідомлення 1С цього
     документа; skipped_count і skipped — документи, що не проводяться за задумом (проведення заборонене в
     метаданих, помічені на вилучення, або конфігурація так повідомляє): це не помилки; ok_with_messages. Для client, поки
-    триває, — job: стан через enterprise_status(job, wait=600), там і підсумок."""
+    триває, — job: стан через designer_status(job, wait=600), там і підсумок."""
     try:
         if via not in ("auto", "com", "client"):
             raise BridgeError("via: auto | com | client")
@@ -3623,7 +4195,7 @@ async def post_test(base: str, documents: list[str] | None = None, query: str = 
                **({"code": _shown_code(code, params or {})[:20000]} if code else {})})
         out = _post_view(j, res)
         if out["state"] == "running":
-            out["hint"] = f"Проведення ще триває: enterprise_status(\"{j['job']}\", wait=600) поверне підсумок."
+            out["hint"] = f"Проведення ще триває: designer_status(\"{j['job']}\", wait=600) поверне підсумок."
         return out
     except Exception as e:  # noqa: BLE001
         return _err(e)
@@ -3719,35 +4291,28 @@ def _python() -> str:
     return str(exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else exe)
 
 
-@mcp.tool()
-async def testrunner_setup(base: str, activate: bool = True, config_dir: str = "") -> dict:
-    """Налаштувати тест-ранер YaXUnit (MCP yaxunit-runner) під базу асистента: створити
-    <config_dir>/yaxunit-runner-<base>.yml (без пароля), зробити базу активною для тест-ранера й перевести
-    запис yaxunit-runner у .mcp.json проєктів на запуск через Міст (пароль Міст передає сам, у файли не пише).
-    Потрібні: база-копія, config_access = load, робоча папка project_dir. Після виклику перезапустіть
-    сесію агента, щоб тест-ранер стартував з новою базою. config_dir: каталог YAML (запамʼятовується)."""
-    try:
-        import bas_testrunner as tr
-        with bc.locked():
-            cfg, path, reg = _settings_ctx()
+def _testrunner_switch(base: str, on: bool) -> dict:
+    """Увімкнути тест-ранер YaXUnit для бази (YAML без пароля, запис у .mcp.json проєктів) або прибрати його з .mcp.json:
+    інакше Java-процес стартує з кожною сесією агента, навіть коли тестів ніхто не запускає."""
+    import bas_testrunner as tr
+    with bc.locked():
+        cfg, path, reg = _settings_ctx()
+        if on:
             tr.check(cfg, reg, base)
-            if config_dir:
-                cfg.setdefault("testrunner", {})["config_dir"] = config_dir
-            if activate:
-                cfg.setdefault("testrunner", {})["active"] = base
-            if config_dir or activate:
-                bc.save(cfg, path)
-        res = {"base": base, "config": tr.write_config(cfg, path, reg, base)}
-        res["mcp_json"] = tr.wire(cfg, path, reg, _python())
-        res["testrunner"] = tr.status(cfg, path, reg)
-        if not res["mcp_json"]:
-            res["hint"] = ("У відомих .mcp.json немає сервера yaxunit-runner. Додайте його (java -jar mcp-yaxunit-runner-*.jar) "
-                           "у .mcp.json проєкту й викличте testrunner_setup ще раз.")
-        res["message"] = "Перезапустіть сесію агента, щоб тест-ранер підхопив базу «" + base + "»."
-        audit({"tool": "testrunner_setup", "base": base, "activate": activate})
-        return res
-    except Exception as e:  # noqa: BLE001
-        return _err(e)
+            cfg.setdefault("testrunner", {})["active"] = base
+            files = tr.wire(cfg, path, reg, _python())
+        else:
+            files = tr.unwire(cfg, path, reg)
+        bc.save(cfg, path)
+    audit({"tool": "testrunner_setup", "base": base, "activate": on})
+    if not on:
+        return {"testrunner": "вимкнено", "mcp_json": files, "message": "Діє з наступної сесії агента. Повернути: testrunner=true."}
+    res = {"testrunner": "увімкнено", "config": tr.write_config(cfg, path, reg, base), "mcp_json": files,
+           "message": f"Перезапустіть сесію агента, щоб тест-ранер підхопив базу «{base}»."}
+    if not files:
+        res["hint"] = ("У відомих .mcp.json немає сервера yaxunit-runner. Додайте його (java -jar mcp-yaxunit-runner-*.jar) у "
+                       ".mcp.json проєкту й повторіть виклик.")
+    return res
 
 
 def _testrunner_status() -> dict:

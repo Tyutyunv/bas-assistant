@@ -1,6 +1,8 @@
 """Операції Конфігуратора без 1С: стислі відповіді, етапи, таймаут перевірки, повтор після 0xC0000005."""
 import asyncio
 import json
+import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -507,6 +509,18 @@ class Jobs(unittest.TestCase):
             self.assertEqual(r["log_tail"], ["b", "c", "d"])
             self.assertNotIn("_live_log", r)
             run(b._designer_wait(job, 30))
+
+
+def _writable(func, path, _exc):  # обʼєкти git мають позначку «лише для читання»
+    try:
+        os.chmod(path, 0o700)
+        func(path)
+    except OSError:
+        pass
+
+
+def tearDownModule():
+    shutil.rmtree(TMP, onerror=_writable)
 
 
 if __name__ == "__main__":

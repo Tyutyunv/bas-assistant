@@ -52,10 +52,10 @@ def check(cfg: dict, reg: dict, bid: str) -> dict:
     if bc.CONFIG_ACCESS.index(lvl) < bc.CONFIG_ACCESS.index(NEED):
         raise ValueError(f"для бази «{bid}» рівень роботи з конфігурацією «{lvl}»; тест-ранер уміє завантажувати "
                          f"конфігурацію в базу (build_project), тому потрібен «{NEED}». Підвищити може людина: "
-                         f"settings_update_base(\"{bid}\", {{\"config_access\": \"{NEED}\"}}) → підтвердження в Пульті.")
+                         f"settings_base(\"{bid}\", fields={{\"config_access\": \"{NEED}\"}}) → підтвердження в Пульті.")
     if not v["project_dir"]:
         raise ValueError(f"для бази «{bid}» не задано робочу папку проєкту (там src\\cf): "
-                         f"settings_update_base(\"{bid}\", {{\"project_dir\": \"...\"}})")
+                         f"settings_base(\"{bid}\", fields={{\"project_dir\": \"...\"}})")
     if v["type"] == "server" and not v["server_allowed"]:
         raise ValueError(f"сервер бази «{bid}» не в списку дозволених")
     return v
@@ -136,6 +136,7 @@ def is_wrapped(entry: dict) -> bool:
 def wire(cfg: dict, path: Path, reg: dict, python: str) -> list[dict]:
     """Перевести наявні записи yaxunit-runner у .mcp.json на запуск через обгортку. Інші сервери не чіпаємо."""
     out = []
+    restore(cfg, path)
     for f, bid in mcp_files(cfg, reg).items():
         data = bc.read_json(f, None) if f.exists() else None
         entry = ((data or {}).get("mcpServers") or {}).get(SERVER)
@@ -155,6 +156,32 @@ def wire(cfg: dict, path: Path, reg: dict, python: str) -> list[dict]:
         bc.write_json(f, data, bc.data_dir(cfg, path) / "backups")
         out.append({"file": str(f), "state": "wired", "base": bid or "(активна)"})
     return out
+
+
+def unwire(cfg: dict, path: Path, reg: dict) -> list[dict]:
+    """Прибрати yaxunit-runner з .mcp.json відомих проєктів: він не стартуватиме з кожною сесією. Сам запис лежить у
+    налаштуваннях асистента (stash) і повертається через restore()."""
+    out, stash = [], cfg.setdefault("testrunner", {}).setdefault("stash", {})
+    for f in mcp_files(cfg, reg):
+        data = bc.read_json(f, None) if f.exists() else None
+        entry = ((data or {}).get("mcpServers") or {}).get(SERVER)
+        if entry:
+            stash[str(f)] = entry
+            del data["mcpServers"][SERVER]
+            bc.write_json(f, data, bc.data_dir(cfg, path) / "backups")
+            out.append({"file": str(f), "state": "removed"})
+    return out
+
+
+def restore(cfg: dict, path: Path) -> None:
+    """Повернути записи, прибрані unwire()."""
+    stash = (cfg.get("testrunner") or {}).pop("stash", None) or {}
+    for name, entry in stash.items():
+        f = Path(name)
+        data = bc.read_json(f, None) if f.exists() else None
+        if data is not None and SERVER not in data.setdefault("mcpServers", {}):
+            data["mcpServers"][SERVER] = entry
+            bc.write_json(f, data, bc.data_dir(cfg, path) / "backups")
 
 
 def status(cfg: dict, path: Path, reg: dict) -> dict:
@@ -211,7 +238,7 @@ def main(argv: list[str]) -> int:
         reg = bc.load_registry(cfg, path)
         base = base or settings(cfg, path)["active"]
         if not base:
-            raise ValueError("не вибрано базу для тест-ранера: testrunner_setup(base) у BAS Асистенті")
+            raise ValueError("не вибрано базу для тест-ранера: settings_project_files(base, testrunner=true) у BAS Асистенті")
         write_config(cfg, path, reg, base)
         pwd = next((d.get("password", "") for d in reg["databases"] if d["id"] == base), "")
         env["SPRING_CONFIG_IMPORT"] = str(config_file(cfg, path, base))

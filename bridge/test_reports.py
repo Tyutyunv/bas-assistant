@@ -25,8 +25,16 @@ import bas_port as port  # noqa: E402
 FULL = {"access": "data", "confirm": "none", "run_epf": "free"}
 
 
+def _writable(func, path, _exc):  # обʼєкти git мають позначку «лише для читання»
+    try:
+        os.chmod(path, 0o700)
+        func(path)
+    except OSError:
+        pass
+
+
 def tearDownModule():
-    shutil.rmtree(TMP, ignore_errors=True)
+    shutil.rmtree(TMP, onerror=_writable)
 
 
 def run(coro):

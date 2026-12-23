@@ -32,6 +32,7 @@ for _a in sys.argv[1:]:  # ярлик передає шлях до налашт�
 import bas_config as bc  # noqa: E402
 import bas_guard  # noqa: E402
 import bas_project  # noqa: E402
+import bas_snapshot  # noqa: E402
 import bas_tools  # noqa: E402
 
 BRIDGE = ROOT / "bridge" / "bas_bridge.py"
@@ -211,6 +212,7 @@ class Api:
             for bid in cfg["bases"]:
                 v = bc.base_view(cfg, reg, bid)
                 v["last"] = last.get(bid, "")
+                v["conflict"] = bc.role_conflict(cfg, reg, bid)
                 bases.append(v)
             unlinked = [{k: d.get(k, "") for k in ("id", "name", "type", "path", "server", "ref", "user")}
                         for d in reg["databases"] if d["id"] not in cfg["bases"]]
@@ -244,7 +246,8 @@ class Api:
         db = self._db(reg, bid)
         if not db:
             return fail("бази немає в реєстрі підключень")
-        res = self._probe(db)
+        jobs_off = bool((cfg["bases"].get(bid) or {}).get("jobs_off"))  # після оновлення з архіву завдання ще не вимкнено
+        res = self._probe({**db, "disable_jobs": jobs_off})
         if res.get("ok"):
             res["checked"] = dt.datetime.now().isoformat(timespec="seconds")
             with bc.locked():  # перевірка триває до 3 хв: записуємо у свіжі налаштування і лише для тієї самої бази
@@ -256,6 +259,8 @@ class Api:
                                                                            "compatibility", "forms", "checked")}
                     if old:
                         fresh["bases"][bid]["info"]["safe_mode"] = old
+                    if jobs_off and isinstance(res.get("jobs_disabled"), int):
+                        fresh["bases"][bid].pop("jobs_off", None)
                     bc.save(fresh, fpath)
         return res
 
@@ -283,14 +288,17 @@ class Api:
             bc.validate({k: v for k, v in form.items() if k in fields}, bid if is_new else None)
             if is_new and bid in cfg["bases"]:
                 return fail(f"База «{bid}» уже підключена до асистента.")
-            if form.get("copy") is not True:
-                return fail("Асистент працює лише з копіями. Підтвердіть, що це копія бази.")
+            prod = form.get("prod") is True
+            if (form.get("copy") is True) == prod:
+                return fail("Вкажіть, що це за база: копія чи робоча.")
+            if prod:
+                form = {**form, **bc.effective({**form, "prod": True})}
             if form.get("type") == "file" and not form.get("path"):
                 return fail("Вкажіть каталог бази.")
             if form.get("type") == "server":
                 if not form.get("server") or not form.get("ref"):
                     return fail("Вкажіть сервер 1С та імʼя бази на сервері.")
-                if form["server"].lower() not in [s.lower() for s in cfg["servers"]] and not form.get("allow_server"):
+                if not prod and form["server"].lower() not in [s.lower() for s in cfg["servers"]] and not form.get("allow_server"):
                     return fail(f"Сервер «{form['server']}» ще не дозволений. Поставте позначку, що на ньому лише копії.")
             if form.get("run_epf", "off") not in ("", "off") and not form.get("exchange_dir"):
                 form["exchange_dir"] = str(Path(form.get("project_dir") or bc.default_project_dir(cfg, bid)) / "exchange")
@@ -298,6 +306,9 @@ class Api:
             if not ch.get("password"):
                 ch.pop("password", None)
             bc.apply(cfg, reg, bid, ch)
+            clash = bc.role_conflict(cfg, reg, bid)
+            if clash:
+                return fail(f"Не збережено: {clash}. Одна база не може бути і копією, і робочою.")
             if form.get("info"):
                 cfg["bases"][bid]["info"] = form["info"]
             bc.save_registry(cfg, path, reg)
@@ -341,7 +352,9 @@ class Api:
         if mode not in ("DESIGNER", "ENTERPRISE"):
             return fail("невідомий режим")
         args = self._v8_args(db)
-        subprocess.Popen([args[0], mode, *args[1:]], close_fds=True)
+        # копія не повинна сама обмінюватися з іншими базами чи слати пошту, поки в ній працюють
+        jobs = ["/AllowExecuteScheduledJobs", "-Off"] if mode == "ENTERPRISE" else []
+        subprocess.Popen([args[0], mode, *args[1:], *jobs], close_fds=True)
         bc.append_journal({"tool": "panel_launch", "base": bid, "mode": mode})
         return ok()
 
@@ -378,6 +391,103 @@ class Api:
 
         threading.Thread(target=run, daemon=True).start()
         return ok(job=job["id"])
+
+    # ───── знімки файлових баз ─────
+    def snapshots(self, bid: str) -> dict:
+        try:
+            cfg, path, reg = self._ctx()
+            v = bc.base_view(cfg, reg, bid)
+            if v["type"] == "server":
+                return ok(server=True, note=bas_snapshot.SERVER_TEXT, snapshots=[])
+            snaps = [{**{k: s.get(k) for k in ("id", "created", "note", "keep", "auto", "version")},
+                      "size": bas_snapshot._gb(s.get("size", 0))} for s in bas_snapshot.listing(cfg, v)]
+            job = self._jobs.get(f"snap-{bid}") or {}
+            return ok(snapshots=snaps, dir=str(bas_snapshot.root(cfg, v)), prod=bool(v["prod"]),
+                      size=bas_snapshot._gb(bas_snapshot.db_file(v).stat().st_size),
+                      job={k: x for k, x in job.items() if k != "id"})
+        except Exception as e:  # noqa: BLE001
+            return {**fail(e), "snapshots": []}
+
+    def pick_archive(self) -> str:
+        kind = getattr(getattr(webview, "FileDialog", None), "OPEN", None) or webview.OPEN_DIALOG
+        res = self._window.create_file_dialog(kind, file_types=("База 1С або її вивантаження (*.1CD;*.dt)",))
+        return res[0] if res else ""
+
+    def delete_snapshot(self, bid: str, sid: str) -> dict:
+        try:
+            cfg, path, reg = self._ctx()
+            bas_snapshot.delete(cfg, bc.base_view(cfg, reg, bid), sid)
+            bc.append_journal({"tool": "panel_snapshot_delete", "base": bid, "snapshot": sid})
+            return ok()
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+
+    def snapshot_run(self, bid: str, action: str, arg: str = "") -> dict:
+        """create (arg — примітка) | restore (arg — знімок) | refresh (arg — файл архіву). У фоні; стан — у snapshots()."""
+        try:
+            cfg, path, reg = self._ctx()
+            v, db = bc.base_view(cfg, reg, bid), self._db(reg, bid)
+            if action not in ("create", "restore", "refresh"):
+                return fail("невідома дія")
+            if not (v["copy"] or (v["prod"] and action == "create")):
+                return fail("повертати й оновлювати можна лише копію")
+            if (self._jobs.get(f"snap-{bid}") or {}).get("state") == "running":
+                return fail("попередня дія зі знімками ще триває")
+            f = bas_snapshot.db_file(v)
+            if action == "refresh":
+                bas_snapshot.check_source(v, arg)
+        except Exception as e:  # noqa: BLE001
+            return fail(e)
+        job = {"id": f"snap-{bid}", "state": "running", "action": action, "stage": "звільнення бази", "percent": 0}
+        self._jobs[job["id"]] = job
+
+        def progress(stage: str, done: int, total: int) -> None:
+            job.update(stage=stage, percent=done * 100 // total if total > 1 else 0)
+
+        def flag(on: bool) -> None:  # завдання свіжої копії вимкне перше ж підключення, навіть якщо Пульт закриють
+            with bc.locked():
+                c, p = bc.load()
+                if on:
+                    c["bases"][bid]["jobs_off"] = True
+                else:
+                    c["bases"][bid].pop("jobs_off", None)
+                bc.save(c, p)
+
+        def run() -> None:
+            try:
+                bas_snapshot.wait_free(cfg, path, bid, f)
+                if action == "create":
+                    m = bas_snapshot.create(cfg, v, arg, False, False, progress)
+                    job["result"] = f"Знімок зроблено ({bas_snapshot._gb(m['size'])})"
+                elif action == "restore":
+                    bas_snapshot.restore(cfg, v, arg, progress)
+                    job["result"] = "Базу повернуто. Попередній стан лишився знімком"
+                else:
+                    had = bool((cfg["bases"].get(bid) or {}).get("jobs_off"))
+                    flag(True)
+                    try:
+                        bas_snapshot.refresh(cfg, v, arg, str(Path(db["v8path"]) / "1cv8.exe"), progress)
+                    except Exception:
+                        flag(had)
+                        raise
+                    job["stage"] = "вимкнення регламентних завдань"
+                    r = self._probe({**db, "disable_jobs": True})
+                    if r.get("ok") and isinstance(r.get("jobs_disabled"), int):
+                        flag(False)
+                        job["result"] = f"Копію оновлено. Вимкнено регламентних завдань: {r['jobs_disabled']}"
+                    else:
+                        job["warning"] = ("Копію оновлено, але регламентні завдання ще не вимкнено: "
+                                          + str(r.get("jobs_disabled") or r.get("error"))[:300]
+                                          + ". Не відкривайте її поза Пультом. Якщо в архіві інший користувач або пароль, вкажіть їх у "
+                                            "«Налаштувати» і натисніть «Перевірити підключення».")
+                job["state"] = "done"
+            except Exception as e:  # noqa: BLE001
+                job.update(state="error", error=str(e))
+            bc.append_journal({"tool": f"panel_snapshot_{action}", "base": bid, "result": job["state"],
+                               **({"arg": arg} if arg else {}), **{k: job[k] for k in ("error", "warning") if job.get(k)}})
+
+        threading.Thread(target=run, daemon=True).start()
+        return ok()
 
     def detect_markers(self, bid: str) -> dict:
         """Маркери й префікс доробок — з коду XML-вивантаження бази."""
@@ -441,6 +551,7 @@ class Api:
     def settings(self) -> dict:
         cfg, path = bc.load()
         return ok(config=str(path), data_dir=str(bc.data_dir(cfg, path)), registry=str(bc.registry_path(cfg, path)),
+                  snapshots_dir=cfg.get("snapshots_dir") or "", snapshots_keep=int(cfg.get("snapshots_keep") or bas_snapshot.KEEP_DEFAULT),
                   servers=cfg["servers"], limits=cfg["limits"], has_data_dir=bool(cfg.get("data_dir")),
                   install_dir=str(ROOT), version=VERSION)
 
@@ -453,6 +564,11 @@ class Api:
             lim = form.get("limits") or {}
             cfg["limits"] = {"rows": max(1, min(int(lim.get("rows", 200)), 5000)),
                              "cell_chars": max(50, min(int(lim.get("cell_chars", 500)), 20000))}
+            sdir = str(form.get("snapshots_dir") or "").strip()
+            if sdir and not Path(sdir).is_absolute():
+                return fail("Каталог знімків: потрібен повний шлях, наприклад E:\\Знімки")
+            cfg["snapshots_dir"] = sdir
+            cfg["snapshots_keep"] = max(1, min(int(form.get("snapshots_keep") or bas_snapshot.KEEP_DEFAULT), 20))
             bc.save(cfg, path)
             bc.append_journal({"tool": "panel_settings", "servers": cfg["servers"], "limits": cfg["limits"]})
             return ok()

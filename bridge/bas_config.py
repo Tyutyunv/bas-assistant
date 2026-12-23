@@ -109,18 +109,20 @@ def dev_tools(cfg: dict | None = None) -> dict:
     res["missing"] = [n for n, k in (("скіли 1С (cc-1c-skills)", cc), ("Java 17+", java), ("BSL Language Server", bsl)) if not k]
     return res
 
-ACCESS = ("read", "data")
+# read — лише читання; entry — ще й внесення довідників і документів готовими полями (enter_data), без коду;
+# data — будь-яка зміна даних кодом (лише копії)
+ACCESS = ("read", "entry", "data")
 CONFIRM = ("each", "none")
 CONFIG_ACCESS = ("none", "read", "edit", "load")
 APPROACHES = ("config", "extension", "external")
 RUN_EPF = ("off", "each", "allowed", "free")  # запуск зовнішніх обробок у клієнті 1С (enterprise_run)
 
 REG_FIELDS = ("name", "type", "path", "server", "ref", "user", "password", "v8path")
-PROF_FIELDS = ("copy", "access", "confirm", "config_access", "extensions", "run_epf", "exchange_dir", "note", "rules")
+PROF_FIELDS = ("copy", "prod", "entry_objects", "entry_post", "access", "confirm", "config_access", "extensions", "run_epf", "exchange_dir", "note", "rules")
 DEV_FIELDS = ("project_dir", "approach", "prefix", "marker_begin", "marker_end", "checks", "commit_before")
 CONN_FIELDS = ("type", "path", "server", "ref")  # зміна будь-якого = інша база → потрібне підтвердження
 
-DEFAULT_PROFILE = {"copy": False, "access": "read", "confirm": "each", "config_access": "read", "extensions": False,
+DEFAULT_PROFILE = {"copy": False, "prod": False, "entry_objects": "", "entry_post": False, "access": "read", "confirm": "each", "config_access": "read", "extensions": False,
                    "run_epf": "off", "exchange_dir": "", "note": "", "rules": "", "dev": {}}
 DEFAULT_DEV = {"project_dir": "", "approach": "config", "prefix": "", "marker_begin": "", "marker_end": "",
                "checks": {"bsl_ls": True, "syntax": True, "tests": False}, "commit_before": True}
@@ -128,6 +130,82 @@ DEFAULT_DEV = {"project_dir": "", "approach": "config", "prefix": "", "marker_be
 
 class ConfigError(Exception):
     pass
+
+
+# ───────────────────────────── робоча база ─────────────────────────────
+# Робочою (prod) базу позначає лише людина в Пульті. Для неї діє вузький набір дій, хоч би що стояло в налаштуваннях:
+# конфігурацію, розширення, обробки й довільний код не дозволено, а кожне внесення даних підтверджує людина.
+
+PROD_LIMITS = {"copy": False, "confirm": "each", "config_access": "none", "extensions": False, "run_epf": "off",
+               "exchange_dir": ""}
+
+
+def effective(prof: dict) -> dict:
+    """Профіль із правами, які справді діють. Для робочої бази зайве обрізається, навіть якщо файл правили руками."""
+    if not prof.get("prod"):
+        return prof
+    return {**prof, **PROD_LIMITS, "access": "entry" if prof.get("access") == "entry" else "read"}
+
+
+_same_dir: dict[tuple[str, str], tuple[float, bool]] = {}  # недоступна мережева папка відповідає секундами: памʼятаємо
+
+
+def same_database(a: dict, b: dict) -> bool:
+    """Чи два записи реєстру вказують на ту саму базу."""
+    if (a.get("type") or "file") != (b.get("type") or "file"):
+        return False
+    n = lambda x: str(x or "").strip().rstrip("\\/").replace("/", "\\").lower()  # noqa: E731
+    if (a.get("type") or "file") == "server":
+        here = {"localhost", "127.0.0.1", "::1", ".", os.environ.get("COMPUTERNAME", "").lower()}
+
+        def srv(x):  # той самий кластер можна назвати по-різному; 1541 — порт за замовчуванням
+            s = re.sub(r":1541$", "", n(x.get("server")))
+            return "localhost" if s in here else s
+        return bool(a.get("ref")) and (srv(a), n(a.get("ref"))) == (srv(b), n(b.get("ref")))
+    if not a.get("path") or not b.get("path"):
+        return False
+    p, q = n(a["path"]), n(b["path"])
+    if p == q:
+        return True
+    if p.rsplit("\\", 1)[-1] != q.rsplit("\\", 1)[-1]:
+        return False
+    was = _same_dir.get((p, q))  # та сама папка через мережевий диск, посилання чи спільний ресурс
+    if not was or time.monotonic() - was[0] > 600:
+        try:
+            same = os.path.samefile(a["path"], b["path"])
+        except OSError:
+            same = False
+        was = _same_dir[(p, q)] = (time.monotonic(), same)
+    return was[1]
+
+
+def role_conflict(cfg: dict, reg: dict, bid: str) -> str:
+    """Та сама база не може бути водночас копією і робочою: права копії обійшли б захист робочої."""
+    me = next((x for x in reg["databases"] if x["id"] == bid), None)
+    prof = cfg["bases"].get(bid) or {}
+    if not me or not (prof.get("prod") or prof.get("copy")):
+        return ""
+    for d in reg["databases"]:
+        p = cfg["bases"].get(d["id"]) or {}
+        if (d["id"] != bid and bool(p.get("prod")) != bool(prof.get("prod")) and (p.get("prod") or p.get("copy"))
+                and same_database(me, d)):
+            return f"це та сама база, що й «{d.get('name') or d['id']}», яку позначено як {'робочу' if p.get('prod') else 'копію'}"
+    return ""
+
+
+def ask_release(cfg: dict, path: Path, bid: str) -> None:
+    """Попросити всі Мости (кожна сесія агента — окремий процес) закрити зʼєднання з базою: потрібен монопольний доступ."""
+    d = data_dir(cfg, path) / "release"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{bid}.flag").write_text(_now(), encoding="utf-8")
+
+
+def release_asked(cfg: dict, path: Path, bid: str) -> float:
+    """Коли востаннє просили звільнити базу (час файлу) або 0."""
+    try:
+        return (data_dir(cfg, path) / "release" / f"{bid}.flag").stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 # ───────────────────────────── файли ─────────────────────────────
@@ -523,7 +601,7 @@ def read_journal(cfg: dict, path: Path, limit: int = 2000) -> list[dict]:
 def base_view(cfg: dict, reg: dict, bid: str, with_secrets: bool = False) -> dict:
     """Плоский опис бази (реєстр + профіль). Пароль — лише ознака наявності."""
     d = next((x for x in reg["databases"] if x["id"] == bid), {})
-    prof = {**DEFAULT_PROFILE, **cfg["bases"].get(bid, {})}
+    prof = effective({**DEFAULT_PROFILE, **cfg["bases"].get(bid, {})})
     dev = {**DEFAULT_DEV, **(prof.get("dev") or {})}
     v = {"id": bid, "in_registry": bool(d), "has_password": bool(d.get("password"))}
     for k in REG_FIELDS:
@@ -538,7 +616,8 @@ def base_view(cfg: dict, reg: dict, bid: str, with_secrets: bool = False) -> dic
     if not v["project_dir"]:  # робоча папка за замовчуванням — у каталозі даних асистента
         v["project_dir"] = default_project_dir(cfg, bid)
     v["info"] = prof.get("info") or {}
-    v["server_allowed"] = v["type"] != "server" or str(v.get("server", "")).lower() in [s.lower() for s in cfg["servers"]]
+    # список серверів — для копій; робочу базу людина вказує в Пульті поіменно
+    v["server_allowed"] = v["type"] != "server" or bool(v["prod"]) or str(v.get("server", "")).lower() in [s.lower() for s in cfg["servers"]]
     return v
 
 
@@ -573,12 +652,17 @@ def classify(cfg: dict, reg: dict, bid: str, changes: dict) -> tuple[dict, dict,
         if v == old:
             continue
         r = False
+        if k in ("prod", "entry_objects", "entry_post"):
+            raise ConfigError("робочу базу й права на внесення даних до неї налаштовує лише людина в Пульті")
+        if cur.get("prod") and k in ("copy", "confirm", "config_access", "extensions", "run_epf", "exchange_dir"):
+            raise ConfigError(f"це робоча база: «{k}» для неї не змінюється")
         if k == "copy":
             r = v is True
             if r: why.append("позначити базу як копію")
         elif k == "access":
             r = _rank(ACCESS, v) > _rank(ACCESS, old)
-            if r: why.append("дозволити зміну даних")
+            if r: why.append("вносити дані в РОБОЧУ базу (кожен пакет підтверджує людина)" if cur.get("prod")
+                             else "вносити довідники й документи" if v == "entry" else "дозволити зміну даних")
         elif k == "confirm":
             r = v == "none"
             if r: why.append("змінювати дані без підтвердження")
@@ -594,9 +678,9 @@ def classify(cfg: dict, reg: dict, bid: str, changes: dict) -> tuple[dict, dict,
         elif k == "exchange_dir":
             r = bool(v)  # каталог, куди обробки пишуть файли, задає лише людина
             if r: why.append(f"каталог обміну для обробок «{v}»")
-        elif k in CONN_FIELDS and exists and cur.get("copy"):
+        elif k in CONN_FIELDS and exists and (cur.get("copy") or cur.get("prod")):
             r = True
-            why.append(f"змінити {k} уже підтвердженої копії")
+            why.append(f"змінити {k} " + ("робочої бази" if cur.get("prod") else "уже підтвердженої копії"))
         elif k == "server" and str(v).lower() not in [s.lower() for s in cfg["servers"]]:
             r = True
             why.append(f"дозволити сервер «{v}»")
@@ -614,7 +698,7 @@ def validate(changes: dict, bid: str | None = None) -> None:
     for k, allowed in checks.items():
         if k in changes and changes[k] not in allowed:
             raise ConfigError(f"«{k}» має бути одним із: {', '.join(allowed)}")
-    for k in ("copy", "extensions", "commit_before"):
+    for k in ("copy", "prod", "entry_post", "extensions", "commit_before"):
         if k in changes and not isinstance(changes[k], bool):
             raise ConfigError(f"«{k}» має бути true або false")
     if changes.get("exchange_dir") and not Path(str(changes["exchange_dir"])).is_absolute():
@@ -642,8 +726,10 @@ def apply(cfg: dict, reg: dict, bid: str, changes: dict) -> None:
             dev[k] = v
         elif k in PROF_FIELDS:
             prof[k] = v
-    if changes.get("server") and str(changes["server"]).lower() not in [s.lower() for s in cfg["servers"]]:
+    if changes.get("server") and not prof.get("prod") and str(changes["server"]).lower() not in [s.lower() for s in cfg["servers"]]:
         cfg["servers"].append(changes["server"])
+    if prof.get("prod"):
+        prof.update(effective(prof))
     if prof.get("access") != "data":
         prof["confirm"] = "each"
     if prof.get("run_epf") != "allowed":
@@ -665,7 +751,8 @@ def remove(cfg: dict, bid: str) -> bool:
 # Схвалити можна лише те, що показано: якщо база відтоді змінилася, запит скасовується (stale).
 
 GUARD_FIELDS = ("type", "path", "server", "ref", "user", "v8path",
-                "copy", "access", "confirm", "config_access", "extensions", "run_epf", "exchange_dir")
+                "copy", "prod", "entry_objects", "entry_post", "access", "confirm", "config_access", "extensions",
+                "run_epf", "exchange_dir")
 IDENTITY_FIELDS = ("type", "path", "server", "ref", "user", "v8path")
 STALE_TEXT = "налаштування бази змінилися після створення запиту"
 
@@ -713,7 +800,7 @@ def _planned(cfg: dict, reg: dict, bid: str, changes: dict) -> dict:
 
 def raised_rights(before: dict, after: dict) -> list[str]:
     """Поля, де схвалення розширює права або змінює саму базу."""
-    res = [k for k in IDENTITY_FIELDS if before.get("copy") and before.get(k) != after.get(k)]
+    res = [k for k in IDENTITY_FIELDS if (before.get("copy") or before.get("prod")) and before.get(k) != after.get(k)]
     if after.get("copy") and not before.get("copy"):
         res.append("copy")
     for k, seq in (("access", ACCESS), ("config_access", CONFIG_ACCESS)):
@@ -749,7 +836,7 @@ def refresh_requests(cfg: dict, path: Path, reg: dict) -> list[dict]:
     reqs = load_requests(cfg, path)
     changed = False
     for r in reqs:
-        if r["status"] in ("pending", "approved") and (r["status"] == "pending" or r.get("kind") in ("code", "epf")):
+        if r["status"] in ("pending", "approved") and (r["status"] == "pending" or r.get("kind", "settings") != "settings"):
             why = stale_reason(cfg, reg, r)
             if why:
                 _close(r, "stale", why)
@@ -765,7 +852,7 @@ def add_request(cfg: dict, path: Path, reg: dict, base: str, changes: dict, why:
     reqs = refresh_requests(cfg, path, reg)
     rid = uuid.uuid4().hex[:8]
     for r in reqs:
-        if r["base"] == base and r["status"] == "pending" and r.get("kind") != "code":
+        if r["base"] == base and r["status"] == "pending" and r.get("kind", "settings") == "settings":
             changes = {**r["changes"], **changes}
             why = list(dict.fromkeys([*r["why"], *why]))
             _close(r, "merged", f"увійшов у новий запит {rid}")
@@ -779,20 +866,24 @@ def add_request(cfg: dict, path: Path, reg: dict, base: str, changes: dict, why:
     return req
 
 
+CODE_KINDS = ("code", "data")  # показане людині = те, що буде записано; звіряється хешем
+
+
 def code_hash(code: str) -> str:
     return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
 
 def add_code_request(cfg: dict, path: Path, reg: dict, base: str, change_id: str, code: str,
-                     preview: dict, expires: str) -> dict:
-    """Запит на одноразове застосування коду (confirm = each). Викликати всередині locked()."""
+                     preview: dict, expires: str, kind: str = "code", why: str = "змінити дані в базі") -> dict:
+    """Запит на одноразове застосування коду (kind = code) або пакета даних enter_data (kind = data).
+    Викликати всередині locked()."""
     reqs = refresh_requests(cfg, path, reg)
     # один запит на один пробний запуск: після відхилення чи скасування попросити знову можна лише з новим preview_code
     old = next((r for r in reqs if r.get("change_id") == change_id), None)
     if old:
         return old
-    req = {"id": uuid.uuid4().hex[:8], "kind": "code", "ts": _now(), "base": base, "change_id": change_id,
-           "changes": {}, "why": ["змінити дані в базі"], "source": "chat", "status": "pending", "expires": expires,
+    req = {"id": uuid.uuid4().hex[:8], "kind": kind, "ts": _now(), "base": base, "change_id": change_id,
+           "changes": {}, "why": [why], "source": "chat", "status": "pending", "expires": expires,
            "code": code, "code_sha256": code_hash(code), "preview": preview,
            "before": snapshot(cfg, reg, base)}
     reqs.append(req)
@@ -813,10 +904,45 @@ def consume_code_request(req_id: str, base: str, change_id: str, code: str) -> N
         cfg, path = load()
         reqs = refresh_requests(cfg, path, load_registry(cfg, path))
         req = next((r for r in reqs if r["id"] == req_id), None)
-        if (not req or req.get("kind") != "code" or req["status"] != "approved" or req["base"] != base
+        if (not req or req.get("kind") not in CODE_KINDS or req["status"] != "approved" or req["base"] != base
                 or req["change_id"] != change_id or req["code_sha256"] != code_hash(code)
                 or code_hash(req["code"]) != req["code_sha256"]):
             raise ConfigError("немає чинного схвалення саме цієї зміни" + (f" ({req['reason']})" if req and req.get("reason") else ""))
+        req.update(status="used", used=_now())
+        _save_requests(cfg, path, reqs)
+
+
+# ───────────────────────────── дія з базою, яку дозволяє людина (повернення до знімка, оновлення копії) ─────────────
+
+def add_action_request(cfg: dict, path: Path, reg: dict, base: str, action: dict, why: str, expires: str) -> dict:
+    """action: {"action": "restore", "title": …, "details": [рядки], …}. Та сама дія — той самий запит.
+    Викликати всередині locked()."""
+    reqs = refresh_requests(cfg, path, reg)
+    key = code_hash(json.dumps([base, action], ensure_ascii=False, sort_keys=True))
+    for r in reversed(reqs):
+        if r.get("kind") == "action" and r.get("action_key") == key:
+            if r["status"] in ("pending", "approved"):
+                return r
+            if r["status"] == "rejected" and time.time() - dt.datetime.fromisoformat(r["resolved"]).timestamp() < 600:
+                return r  # щойно відмовили: не питати те саме ще раз
+            break
+    req = {"id": uuid.uuid4().hex[:8], "kind": "action", "ts": _now(), "base": base, "changes": {}, "why": [why],
+           "source": "chat", "status": "pending", "expires": expires, "action_key": key, "action": action,
+           "before": snapshot(cfg, reg, base)}
+    reqs.append(req)
+    _save_requests(cfg, path, reqs)
+    return req
+
+
+def consume_action_request(req_id: str, base: str, action: dict) -> None:
+    """Одноразово використати дозвіл саме на цю дію."""
+    key = code_hash(json.dumps([base, action], ensure_ascii=False, sort_keys=True))
+    with locked():
+        cfg, path = load()
+        reqs = refresh_requests(cfg, path, load_registry(cfg, path))
+        req = next((r for r in reqs if r["id"] == req_id), None)
+        if not req or req.get("kind") != "action" or req["status"] != "approved" or req.get("action_key") != key:
+            raise ConfigError("немає чинного дозволу саме цієї дії" + (f" ({req['reason']})" if req and req.get("reason") else ""))
         req.update(status="used", used=_now())
         _save_requests(cfg, path, reqs)
 
@@ -918,7 +1044,7 @@ def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> di
         if not req or req["status"] != "pending":
             why = f": {req['reason']}" if req and req.get("reason") else ""
             raise ConfigError(f"запит уже не чинний{why}. Нічого не змінено. Перевірте список запитів")
-        if approve and req.get("kind") == "code" and code_hash(req["code"]) != req["code_sha256"]:
+        if approve and req.get("kind") in CODE_KINDS and code_hash(req["code"]) != req["code_sha256"]:
             _close(req, "stale", "код у запиті змінено")
             _save_requests(cfg, path, reqs)
             raise ConfigError("код у запиті змінено, тому нічого не застосовано")
@@ -930,7 +1056,7 @@ def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> di
                 _save_requests(cfg, path, reqs)
                 raise
             save(cfg, path)
-        if approve and req.get("kind") not in ("code", "epf"):
+        if approve and req.get("kind", "settings") == "settings":
             apply(cfg, reg, req["base"], {**req["changes"], **(extra or {})})
             save_registry(cfg, path, reg)
             save(cfg, path)
@@ -940,7 +1066,8 @@ def resolve_request(req_id: str, approve: bool, extra: dict | None = None) -> di
         refresh_requests(cfg, path, reg)
     append_journal({"tool": "panel_request", "base": req["base"], "request": req_id, "kind": req.get("kind", "settings"),
                     "approved": approve, "changes": {k: v for k, v in req["changes"].items() if k != "password"},
-                    **({"change_id": req["change_id"], "code_sha256": req["code_sha256"]} if req.get("kind") == "code" else {}),
+                    **({"change_id": req["change_id"], "code_sha256": req["code_sha256"]} if req.get("kind") in CODE_KINDS else {}),
+                    **({"action": req["action"]} if req.get("kind") == "action" else {}),
                     **({"epf": req["run"]["epf"], "epf_sha256": req["run"]["sha256"], "param": req["run"]["param"],
                         "trusted": bool(req.get("trusted"))} if req.get("kind") == "epf" else {})})
     return req

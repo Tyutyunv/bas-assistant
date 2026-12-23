@@ -65,6 +65,9 @@
   .section .grow { flex: 1; }
   .base { background: var(--panel); border-radius: 12px; padding: 16px 20px; margin-bottom: 10px; display: grid; grid-template-columns: minmax(0, 1fr) 500px auto; gap: 8px 24px; align-items: center; }
   .base.off { box-shadow: inset 5px 0 0 var(--amber); }
+  .base.prod { box-shadow: inset 5px 0 0 #8a3b1d; }
+  .base.prod.off { box-shadow: inset 5px 0 0 var(--amber); }
+  .pill.prod { background: #f6e3da; color: #7a3115; font: 600 13px/1.5 var(--din); vertical-align: 2px; }
   .base .where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .base .errbox { grid-column: 1 / -1; }
   .switch { position: relative; display: grid; grid-template-columns: repeat(4, 1fr); background: var(--groove); border-radius: 8px; padding: 3px; box-shadow: inset 0 1px 3px rgba(22,48,42,.22); }
@@ -73,6 +76,8 @@
   .switch button[aria-checked=true] { color: #fff; }
   .switch .knob { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / 4); background: var(--accent); border-radius: 6px; box-shadow: 0 1px 3px rgba(22,48,42,.4); transition: transform .22s cubic-bezier(.3,.9,.4,1); }
   .switch.l3 .knob { background: #a8431b; }
+  .switch.two { grid-template-columns: repeat(2, 1fr); max-width: 330px; }
+  .switch.two .knob { width: calc((100% - 6px) / 2); }
   .switch.custom .knob { display: none; }
   .level { font-size: 13px; color: var(--muted); margin-top: 6px; min-height: 20px; }
   @media (max-width: 1080px) { .base { grid-template-columns: minmax(0,1fr) auto; } .base .rights { grid-column: 1 / -1; grid-row: 2; } }
@@ -126,6 +131,11 @@
   .toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: var(--text); color: #fff; padding: 11px 20px; border-radius: 8px; display: none; z-index: 20; max-width: 80vw; }
   .kv { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; margin-top: 8px; font-size: 14px; }
   .kv div:nth-child(odd) { color: var(--muted); } .kv div { word-break: break-word; }
+  .snap { display: flex; gap: 14px; align-items: center; padding: 11px 0; border-bottom: 1px solid var(--line); }
+  .snap > div:first-child { flex: 1; min-width: 0; }
+  .bar { height: 8px; border-radius: 4px; background: var(--groove); overflow: hidden; margin-top: 8px; }
+  .bar i { display: block; height: 100%; background: var(--accent); transition: width .4s; }
+  pre.reqtext { font: 15px/1.5 "Segoe UI", system-ui, sans-serif; max-height: 420px; }
   .empty { background: rgba(255,255,255,.5); border: 1px dashed #a9bcb2; border-radius: 12px; padding: 30px; text-align: center; color: var(--muted); }
   .demo { display: none; position: fixed; right: 12px; bottom: 10px; font-size: 12px; color: var(--muted); background: var(--panel); padding: 3px 10px; border-radius: 10px; }
   .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--groove); margin: 14px 0 20px; }
@@ -169,6 +179,7 @@
 <main id="main"></main>
 <div class="modal-bg" id="wizard"><div class="modal" id="wizardBody" role="dialog" aria-modal="true"></div></div>
 <div class="modal-bg" id="editor"><div class="modal wide" id="editorBody" role="dialog" aria-modal="true"></div></div>
+<div class="modal-bg" id="snaps"><div class="modal" id="snapsBody" role="dialog" aria-modal="true"></div></div>
 <div class="modal-bg" id="ask"><div class="modal ask" id="askBody" role="alertdialog" aria-modal="true"></div></div>
 <div class="demo" id="demoBadge">демо-режим: відкрито не через Пульт</div>
 <div class="toast" id="toast" role="status"></div>
@@ -178,20 +189,30 @@ const DEMO_BASE = { id: "demo-upp", name: "Демо УПП (копія)", type: 
   config_access: "edit", extensions: false, project_dir: "D:\\Проєкти\\demo-upp", approach: "config", prefix: "Дор_", marker_begin: "", marker_end: "",
   checks: { bsl_ls: true, syntax: true, tests: false }, commit_before: true, rules: "", note: "УПП 1.3", has_password: true, in_registry: true, server_allowed: true,
   info: { forms: "звичайні", synonym: "Управління виробничим підприємством", version: "1.3.94.2", compatibility: "Версия8_2_13" }, last: "2026-11-28T14:02:00" };
-const DEMO = new URLSearchParams(location.search).get("demo") || "";  // перегляд без Пульта: ?demo=first | busy | many
+const DEMO = new URLSearchParams(location.search).get("demo") || "";  // перегляд без Пульта: ?demo=first | ok | busy | many
 const DEMO_BASES = DEMO === "first" ? [] : [DEMO_BASE,
   { ...DEMO_BASE, id: "demo-buh", name: "Демо Бухгалтерія (копія)", path: "D:\\Бази\\Демо Бухгалтерія", access: "read", confirm: "each", config_access: "read", info: { forms: "керовані", synonym: "Бухгалтерія, редакція 2.1", version: "2.1.35.3" } },
   { ...DEMO_BASE, id: "demo-ut", name: "Демо Торгівля (копія)", path: "D:\\Бази\\Демо Торгівля", confirm: "each", config_access: "load", extensions: true, info: { forms: "звичайні", synonym: "Управління торговим підприємством", version: "1.2" } },
   { ...DEMO_BASE, id: "demo-sql", name: "Демо SQL (копія)", type: "server", server: "127.0.0.1", ref: "DEMO_SQL", config_access: "load", extensions: true, run_epf: "free", info: { safe_mode: "не вмикається" }, last: "" }];
+if (DEMO === "ok" || DEMO === "busy" || DEMO === "many") DEMO_BASES.push(
+  { ...DEMO_BASE, id: "zavod", name: "Завод, облік", copy: false, prod: true, path: "\\\\server\\Bases\\Zavod", user: "АсистентЧитання", access: "read", confirm: "each", config_access: "none", info: { synonym: "Бухгалтерія, редакція 2.1", version: "2.1.35.3" } },
+  { ...DEMO_BASE, id: "sklad", name: "Склад", copy: false, prod: true, type: "server", server: "srv1c", ref: "SKLAD", access: "entry", entry_objects: "Документ.СчетНаОплатуПокупателю, Справочник.Контрагенты", entry_post: false, confirm: "each", config_access: "none", info: { synonym: "Управління торговим підприємством", version: "1.2" } });
 if (DEMO === "many") for (let i = 1; i < 9; i++) DEMO_BASES.push({ ...DEMO_BASE, id: "n" + i, name: "Копія " + i });
 const demoApi = {
   start_page: async () => "bases",
-  state: async () => ({ ok: true, config: "демо", data_dir: "демо", servers: ["127.0.0.1"], unlinked: [], pending: DEMO === "busy" ? 3 : 0, version: "демо", bases: JSON.parse(JSON.stringify(DEMO_BASES)) }),
+  state: async () => ({ ok: true, config: "демо", data_dir: "демо", servers: ["127.0.0.1"], unlinked: [], pending: DEMO === "busy" ? 5 : 0, version: "демо", bases: JSON.parse(JSON.stringify(DEMO_BASES)) }),
   launcher_bases: async () => ({ ok: true, bases: [{ name: "Бухгалтерія копія", type: "file", path: "D:\\Бази\\Бухгалтерія копія" }, { name: "УТП для тестів", type: "server", server: "127.0.0.1", ref: "UTP_test" }, { name: "Зарплата", type: "file", path: "\\\\server\\Zarplata" }] }),
   test_new: async f => ({ ok: true, config: "Демо", synonym: "Бухгалтерія", version: "2.1.35.3", forms: "керовані" }),
   save_base: async f => { const b = DEMO_BASES.find(x => x.id === f.id); if (b) Object.assign(b, f); else DEMO_BASES.push({ ...DEMO_BASE, ...f, info: f.info || {} }); return { ok: true }; },
   generate_project: async () => ({ ok: true, written: [1, 2], skipped: [] }),
+  snapshots: async id => ({ ok: true, prod: !!DEMO_BASES.find(b => b.id === id)?.prod, dir: "D:\\Бази\\_Знімки\\" + id, size: "4.2 ГБ", job: {}, server: DEMO_BASES.find(b => b.id === id)?.type === "server", note: "Знімки працюють лише з файловими базами.", snapshots: DEMO_BASES.find(b => b.id === id)?.type === "server" ? [] : [
+    { id: "20261221-184210-1a2b", created: "2026-12-21T18:42:10", note: "перед оновленням довідника номенклатури", size: "4.2 ГБ" }, { id: "20261220-091500-3c4d", created: "2026-12-20T09:15:00", note: "стан перед оновленням з архіву", auto: true, size: "4.1 ГБ" }] }),
   requests: async () => ({ ok: true, requests: DEMO !== "busy" ? [] : [
+    { id: "r5", kind: "data", ts: "2026-11-29T14:24:00", base: "sklad", status: "pending", why: ["внести дані у РОБОЧІЙ базі"], changes: {}, expires: "2026-11-29T15:24:00", change_id: "b1b2c3d4e5f6",
+      before: { type: "server", server: "srv1c", ref: "SKLAD", user: "Асистент", prod: true }, preview: {},
+      code: "РОБОЧА БАЗА «Склад»\nНавіщо: рахунок за листом клієнта\n\n1. Новий елемент довідника «Контрагенти»\n   Наименование: ТОВ Приклад\n   КодПоЕДРПОУ: 12345678\n2. Новий документ «Рахунок на оплату покупцю», без проведення\n   Дата: 29.11.2026 14:24:00\n   Контрагент: ТОВ Приклад [новий, №1 у пакеті]\n   Товары, рядків 1:\n     1) Номенклатура: Цвях 100 мм; Количество: 200; Цена: 1.5" },
+    { id: "r4", kind: "action", ts: "2026-11-29T14:22:00", base: "demo-buh", status: "pending", why: ["замінити вміст копії свіжим архівом"], changes: {}, expires: "2026-11-29T15:22:00",
+      before: { type: "file", path: "D:\\Бази\\Демо Бухгалтерія", user: "Адмін", copy: true }, action: { action: "refresh", title: "Оновити копію «Демо Бухгалтерія» зі свіжого архіву", details: ["Файл: D:\\Архіви\\1Cv8.1CD", "Розмір: 4.2 ГБ, змінено 28.11.2026 19:00", "Увесь теперішній вміст копії буде замінено. Він збережеться знімком, до нього можна повернутися.", "Регламентні завдання (обміни, пошта) в оновленій копії буде вимкнено."] } },
     { id: "r3", kind: "epf", ts: "2026-11-29T14:20:00", base: "demo-upp", status: "pending", why: ["запустити зовнішню обробку в клієнті 1С"], changes: {}, expires: "2026-11-29T14:50:00", run_epf: "each",
       before: { type: "file", path: "D:\\Бази\\Демо УПП", user: "Адмін" },
       run: { epf: "ВивантаженняПравил.epf", epf_path: "D:\\Проєкти\\demo-upp\\epf\\ВивантаженняПравил.epf", sha256: "3f7a0c1e9b2d4a6c8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d", param: "rules=Обмін.xml", exchange_dir: "D:\\Обмін\\KD", run_mode: "ordinary" } },
@@ -205,11 +226,11 @@ const demoApi = {
   log: async () => ({ ok: true, files: [], events: [{ ts: "2026-11-28T13:57:00", tool: "run_query", base: "demo-upp", query: "ВЫБРАТЬ 1", rows: 1 }] }),
   health: async () => ({ checks: [{ st: "ok", name: "Платформа 1С / BAS", text: "Демо" }, ...(DEMO === "first" ? [{ st: "warn", name: "BSL Language Server", text: "Не знайдено.", fix: { action: "install_bsl_ls", label: "Завантажити" } }, { st: "err", name: "COM-компонента (comcntr.dll)", text: "Не зареєстрована.", fix: { action: "register_com", label: "Зареєструвати" } }, { st: "warn", name: "Агенти", text: "Не підключено", fix: { action: "goto", arg: "agents", label: "Підключити" } }] : [{ st: "ok", name: "Агенти", text: "Claude Code" }])] }),
   agents: async () => ({ ok: true, manual: "{ }", targets: [{ id: "cursor", app: "Cursor", installed: true, connected: false, current: false, file: "~/.cursor/mcp.json" }] }),
-  settings: async () => ({ ok: true, config: "демо", data_dir: "демо", registry: "демо", servers: ["127.0.0.1"], limits: { rows: 200, cell_chars: 500 }, install_dir: "", version: "демо" }),
+  settings: async () => ({ ok: true, snapshots_dir: "", snapshots_keep: 2, config: "демо", data_dir: "демо", registry: "демо", servers: ["127.0.0.1"], limits: { rows: 200, cell_chars: 500 }, install_dir: "", version: "демо" }),
 };
 let api = new Proxy(demoApi, { get: (t, k) => t[k] || (async () => ({ ok: true })) });
 
-const accessLabel = { read: ["Лише читання", "grey"], data: ["Зміна даних", "warn"] };
+const accessLabel = { read: ["Лише читання", "grey"], entry: ["Внесення довідників і документів", "warn"], data: ["Зміна даних", "warn"] };
 const cfgLabel = { none: "не чіпати", read: "читання", edit: "правки у файлах", load: "завантаження в базу" };
 const epfLabel = { off: "вимкнено", each: "питати щоразу", allowed: "без питань для перевіреної версії", free: "без жодних питань" };
 const kindLabel = { read: ["Читання", "grey"], preview: ["Пробно", "info"], change: ["Змінено", "warn"], blocked: ["Відмова", "err"], settings: ["Налаштування", "info"] };
@@ -219,8 +240,12 @@ const toolText = { run_query: "Запит", describe_object: "Структура
   auto_disconnect: "Автоматичне відключення", project_files: "Файли проєкту", panel_request: "Рішення за запитом", panel_save_base: "Збережено в Пульті", panel_remove_base: "Прибрано в Пульті",
   panel_launch: "Запуск 1С", panel_dump_config: "Вивантаження конфігурації", panel_agent_connect: "Підключено агента", panel_agent_disconnect: "Відключено агента",
   panel_install_python: "Встановлення бібліотек Python", panel_settings: "Налаштування Пульта", panel_move_data_dir: "Перенесено каталог даних",
-  enterprise_run: "Запуск обробки в 1С", enterprise_run_done: "Обробку завершено" };
-const fieldText = { copy: "це копія", access: "доступ до даних", confirm: "підтвердження змін", config_access: "робота з конфігурацією", extensions: "встановлення розширень",
+  enterprise_run: "Запуск обробки в 1С", enterprise_run_done: "Обробку завершено", enter_data: "Підготовка внесення даних", report_run: "Звіт СКД", post_test: "Пробне проведення",
+  designer_dump: "Вивантаження конфігурації", designer_check: "Перевірка конфігурації", designer_load: "Завантаження в базу", designer_package: "Файл для клієнта", client_package: "Пакет для клієнта", port_changes: "Перенесення змін",
+  base_snapshot: "Знімок бази", base_restore: "Повернення до знімка", base_refresh: "Оновлення копії з архіву", jobs_off: "Регламентні завдання копії вимкнено",
+  panel_snapshot_create: "Знімок бази в Пульті", panel_snapshot_restore: "Повернення до знімка в Пульті", panel_snapshot_refresh: "Оновлення копії в Пульті", panel_snapshot_delete: "Видалено знімок",
+  testrunner_setup: "Налаштування тест-ранера", testrunner_start: "Запуск тест-ранера", passwords_moved: "Паролі перенесено у сховище Windows" };
+const fieldText = { copy: "це копія", prod: "робоча база", entry_objects: "що можна вносити", entry_post: "проведення документів", access: "доступ до даних", confirm: "підтвердження змін", config_access: "робота з конфігурацією", extensions: "встановлення розширень",
   run_epf: "запуск обробок у клієнті 1С", exchange_dir: "каталог обміну",
   name: "назва", type: "тип", path: "каталог", server: "сервер", ref: "імʼя на сервері", user: "користувач", note: "примітка", rules: "правила", project_dir: "робоча папка",
   approach: "спосіб доробок", prefix: "префікс", marker_begin: "маркер початку", marker_end: "маркер кінця", checks: "перевірки", commit_before: "коміт перед правками", v8path: "платформа" };
@@ -280,7 +305,7 @@ function setupHtml() {
     ${row(1, !x.broken.length, "Встановити потрібне", x.broken.length ? "Бракує: " + esc(names) : "Програми й бібліотеки на місці.",
       x.missing.length ? '<button class="btn primary" id="fixAll" onclick="fixAll()">Встановити все</button>' : `<button class="btn primary" onclick="render('health')">Показати, що зробити</button>`)}
     ${row(2, x.agent, "Підключити агента", x.agent ? "Агент бачить BAS Асистента." : "Claude, Cursor чи інша програма, у якій ви пишете завдання.", `<button class="btn primary" onclick="render('agents')">Вибрати агента</button>`)}
-    ${row(3, x.bases, "Додати копію бази", x.bases ? "Базу додано." : "Лише копію: робочу базу асистенту не дають.", '<button class="btn primary" onclick="openWizard()">Додати базу</button>')}</div>`;
+    ${row(3, x.bases, "Додати базу", x.bases ? "Базу додано." : "Копію для розробки й спроб або робочу базу, у якій асистент лише дивиться.", '<button class="btn primary" onclick="openWizard()">Додати базу</button>')}</div>`;
 }
 // Усе, чого бракує, одним натисканням, по черзі. Права адміністратора Windows запитає сама.
 async function fixAll() {
@@ -309,37 +334,46 @@ async function loadHealth() {
   if (current === "bases" && $("homeTop")) { const n = S.pending || 0; $("homeTop").innerHTML = statusHtml(n); $("homeSetup").innerHTML = setupHtml(); }
   return r;
 }
-const customLevel = b => `Свій набір: дані ${b.access === "data" ? (b.confirm === "none" ? "змінює без запитань" : "змінює з дозволу") : "лише читає"}, конфігурація: ${cfgLabel[b.config_access] || b.config_access}, обробки: ${epfLabel[b.run_epf || "off"]}.`;
+const customLevel = b => `Свій набір: дані ${b.access === "entry" ? "вносить готовими полями з дозволу" : b.access === "data" ? (b.confirm === "none" ? "змінює без запитань" : "змінює з дозволу") : "лише читає"}, конфігурація: ${cfgLabel[b.config_access] || b.config_access}, обробки: ${epfLabel[b.run_epf || "off"]}.`;
+const entryText = b => ` ${b.entry_objects ? "Можна: " + b.entry_objects + "." : "Можна будь-які довідники й документи."} ${b.entry_post ? "Документи можна проводити." : "Документи записуються непроведеними."}`;
+const levelText = (b, p) => p.d + (b.prod && p.id === "entry" ? entryText(b) : "");
 function switchHtml(b, onpick) {
-  const at = PRESETS.findIndex(p => p.id === presetOf(b));
-  return `<div class="switch ${at < 0 ? "custom" : "l" + at}" role="radiogroup" aria-label="Що дозволено асистенту"><span class="knob" style="transform:translateX(${Math.max(at, 0) * 100}%)"></span>
+  const PRESETS = presetsOf(b), at = PRESETS.findIndex(p => p.id === presetOf(b));
+  return `<div class="switch ${b.prod ? "two" : ""} ${at < 0 ? "custom" : "l" + at}" role="radiogroup" aria-label="Що дозволено асистенту"><span class="knob" style="transform:translateX(${Math.max(at, 0) * 100}%)"></span>
     ${PRESETS.map((p, i) => `<button role="radio" aria-checked="${i === at}" title="${esc(p.d)}" onclick="${onpick(p.id)}">${p.t}</button>`).join("")}</div>
-    <div class="level">${at < 0 ? esc(customLevel(b)) : PRESETS[at].d}</div>`;
+    <div class="level">${esc(at < 0 ? customLevel(b) : levelText(b, PRESETS[at]))}</div>`;
 }
 function baseRow(b) {
   const where = b.type === "server" ? `${b.server} / ${b.ref}` : b.path, info = b.info || {}, id = jsq(b.id);
-  const problem = !b.copy ? ["Чекає підтвердження, що це копія", "Переглянути запит", "render('requests')"] : !b.in_registry ? ["Немає даних для підключення", "Заповнити", `openEditor('${id}')`]
+  const problem = b.conflict ? [`Доступ зупинено: ${esc(b.conflict)}`, "Налаштувати", `openEditor('${id}')`] : !b.copy && !b.prod ? ["Чекає підтвердження, що це копія", "Переглянути запит", "render('requests')"] : !b.in_registry ? ["Немає даних для підключення", "Заповнити", `openEditor('${id}')`]
     : !b.server_allowed ? ["Сервер ще не дозволено", "Дозволити", `openEditor('${id}')`] : null;
-  return `<div class="base ${problem ? "off" : ""}" id="act-${esc(b.id)}">
-    <div style="min-width:0"><h3>${esc(b.name)}</h3>
+  return `<div class="base ${b.prod ? "prod" : ""} ${problem ? "off" : ""}" id="act-${esc(b.id)}">
+    <div style="min-width:0"><h3>${esc(b.name)}${b.prod ? ' <span class="pill prod">робоча</span>' : ""}</h3>
       <div class="muted">${info.synonym ? `${esc(info.synonym)} ${esc(info.version || "")}` : "підключення ще не перевірено"}</div>
       <div class="muted where" title="${esc(where)}">${esc(where)}</div></div>
     <div class="rights">${problem ? `<b>${problem[0]}</b><div style="margin-top:6px"><button class="btn small primary" onclick="${problem[2]}">${problem[1]}</button></div>` : switchHtml(b, p => `setLevel('${id}','${p}')`)}</div>
     <div style="white-space:nowrap"><button class="btn small" onclick="openEditor('${id}')">Налаштувати</button>
       <span class="menu"><button class="btn small" aria-label="Інші дії" onclick="toggleMenu(this)">⋯</button><div class="menu-list">
         <button onclick="testBase('${id}')">Перевірити підключення</button>
-        <button onclick="launch('${id}','ENTERPRISE')">Запустити 1С</button>
+        ${b.type === "server" ? "" : `<button onclick="openSnaps('${id}')">${b.prod ? "Знімки бази" : "Знімки й оновлення копії"}</button>`}
+        ${b.prod ? "" : `<button onclick="launch('${id}','ENTERPRISE')">Запустити 1С</button>
         <button onclick="launch('${id}','DESIGNER')">Відкрити Конфігуратор</button>
         <div class="sep"></div>
         <button onclick="dumpConfig('${id}')">Вивантажити конфігурацію в XML</button>
         <button onclick="genProject('${id}')">Оновити файли проєкту для агентів</button>
-        ${b.project_dir ? `<button onclick="api.open_path('${jsq(b.project_dir)}')">Відкрити робочу папку</button>` : ""}
+        ${b.project_dir ? `<button onclick="api.open_path('${jsq(b.project_dir)}')">Відкрити робочу папку</button>` : ""}`}
         <div class="sep"></div>
         <button onclick="removeBase('${id}')" style="color:var(--err)">Прибрати з асистента</button>
       </div></span></div></div>`;
 }
 const findBases = () => S.bases.filter(b => !FIND || `${b.name} ${b.id} ${b.path} ${b.ref} ${b.info?.synonym || ""}`.toLowerCase().includes(FIND.toLowerCase()));
-function drawBases() { $("bases").innerHTML = findBases().map(baseRow).join("") || '<div class="empty">Такої бази немає.</div>'; }
+function basesHtml() {
+  const list = findBases(), copies = list.filter(b => !b.prod), prod = list.filter(b => b.prod);
+  if (!list.length) return '<div class="empty">Такої бази немає.</div>';
+  return copies.map(baseRow).join("") + (!prod.length ? "" : `${copies.length ? '<h2 style="margin:28px 0 2px">Робочі бази</h2>' : ""}
+    <p class="muted" style="margin:0 0 12px">У них ведуть облік. Код, обробки й зміни конфігурації асистент тут не запускає за жодних прав.</p>${prod.map(baseRow).join("")}`);
+}
+function drawBases() { $("bases").innerHTML = basesHtml(); }
 const SAY = ["Які бази тобі доступні?", "Покажи контрагентів без коду ЄДРПОУ", "Чому не проводиться накладна № 123?", "Зроби звіт: продажі за місяць по менеджерах"];
 async function pageBases() {
   const [st, rq] = await Promise.all([api.state(), api.requests()]);
@@ -352,29 +386,30 @@ async function pageBases() {
   return `<div id="homeTop">${statusHtml(S.pending || 0)}</div>
     ${pend.map(reqCard).join("")}
     <div id="homeSetup">${setupHtml()}</div>
-    ${S.bases.length ? `<div class="section"><h2>Копії баз</h2><span class="grow"></span>
+    ${S.bases.length ? `<div class="section"><h2>${S.bases.every(b => b.prod) ? "Робочі бази" : "Копії баз"}</h2><span class="grow"></span>
       ${S.bases.length > 6 ? `<input placeholder="Знайти базу" aria-label="Знайти базу" value="${esc(FIND)}" oninput="FIND=this.value;drawBases()">` : ""}
       <button class="btn primary" onclick="openWizard()">Додати базу</button></div>
-      <div id="bases">${findBases().map(baseRow).join("")}</div>
+      <div id="bases">${basesHtml()}</div>
       <h2 style="margin-top:32px">Що можна написати агенту</h2><div class="say">${SAY.map(s => `<button title="Скопіювати" onclick="copyText(this.textContent)">${esc(s)}</button>`).join("")}</div>` : ""}`;
 }
 // Перемикач прав прямо на головній: зміна діє одразу
 async function setLevel(id, preset) {
-  const b = S.bases.find(x => x.id === id);
+  const b = S.bases.find(x => x.id === id), PRESETS = presetsOf(b);
   if (presetOf(b) === preset) return;
+  if (preset === "entry" && !await ask("Дозволити вносити дані в робочу базу?", `Асистент готуватиме пакет: які довідники й документи створити або змінити в «${b.name}». У базу він потрапить лише після вашого дозволу в Пульті, окремого для кожного пакета.\n\nЩо саме можна вносити, вкажіть у «Налаштувати» → «Доступ».`, "Дозволити вносити")) return;
   if (preset === "trusted" && !await ask("Дозволити все без запитань?", `Агент сам змінюватиме дані, завантажуватиме конфігурацію й запускатиме будь-які обробки в «${b.name}». Ви нічого не схвалюватимете.\n\nВмикайте лише для копії, яку не шкода відновити.`, "Дозволити все")) return;
   const form = withPreset({ ...b, password: "" }, preset);
-  delete form.info; delete form.last;
+  delete form.info; delete form.last; delete form.conflict;
   const r = await api.save_base(form);
   if (!r.ok) return toast("Не змінено: " + r.error);
   Object.assign(b, form);
   const row = $("act-" + id);
   // бігунок рухається на місці, без перемальовування сторінки
-  row.querySelector(".switch").className = "switch l" + PRESETS.findIndex(p => p.id === preset);
+  row.querySelector(".switch").className = `switch ${b.prod ? "two " : ""}l` + PRESETS.findIndex(p => p.id === preset);
   row.querySelector(".knob").style.transform = `translateX(${PRESETS.findIndex(p => p.id === preset) * 100}%)`;
   row.querySelectorAll(".switch button").forEach((x, i) => x.setAttribute("aria-checked", PRESETS[i].id === preset));
-  row.querySelector(".level").textContent = PRESETS.find(p => p.id === preset).d;
-  if (b.project_dir) api.generate_project(id);  // правила для агента в AGENTS.md мають збігатися з правами
+  row.querySelector(".level").textContent = levelText(b, PRESETS.find(p => p.id === preset));
+  if (b.project_dir && !b.prod) api.generate_project(id);  // правила для агента в AGENTS.md мають збігатися з правами
   toast(`«${b.name}»: ${PRESETS.find(p => p.id === preset).t.toLowerCase()}`);
 }
 const closeMenus = () => document.querySelectorAll(".menu.open").forEach(x => x.classList.remove("open"));
@@ -425,9 +460,51 @@ async function removeBase(id) {
   await api.remove_base(id); toast("Базу прибрано з асистента"); render("bases");
 }
 
+// ═════ Знімки й оновлення копії ═════
+let SN = "", snTimer = 0;
+async function openSnaps(id) { SN = id; $("snapsBody").innerHTML = '<div class="empty">Читаю список знімків…</div>'; $("snaps").classList.add("open"); drawSnaps(); }
+function closeSnaps() { clearTimeout(snTimer); SN = ""; $("snaps").classList.remove("open"); }
+async function drawSnaps(err) {
+  clearTimeout(snTimer);
+  const id = SN, b = S.bases.find(x => x.id === id), r = await api.snapshots(id);
+  if (SN !== id) return;
+  const j = r.job || {}, run = j.state === "running", keep = $("snNote")?.value || "", dis = run ? "disabled" : "";
+  const state = run ? `<div class="reqbase"><b>${esc(j.stage)}</b>${j.percent ? ` ${j.percent} %` : "…"}<div class="bar"><i style="width:${j.percent || 3}%"></i></div></div>`
+    : err || j.error ? `<div class="errbox">${esc(err || j.error)}</div>` : j.warning ? `<div class="note" style="margin-top:12px">${esc(j.warning)}</div>` : j.result ? `<div class="result ok" style="margin-top:12px">${esc(j.result)}</div>` : "";
+  const list = (r.snapshots || []).map(x => `<div class="snap"><div><b>${fmtTs(x.created)}</b> <span class="muted">${esc(x.size)}${x.keep ? ", не прибирати" : ""}</span><div class="muted">${esc(x.note || (x.auto ? "зроблено автоматично" : "без примітки"))}</div></div>
+      ${r.prod ? "" : `<button class="btn small" ${dis} onclick="snapDo('restore','${jsq(x.id)}')">Повернути</button>`}
+      <button class="btn small danger" ${dis} onclick="snapDelete('${jsq(x.id)}')">Видалити</button></div>`).join("");
+  $("snapsBody").innerHTML = `<h2>${esc(b?.name || id)}</h2>
+    <p class="muted" style="margin:4px 0 0">Знімок — це повна копія файлу бази${r.size ? ` (${esc(r.size)})` : ""}. ${r.prod ? "Поки він робиться, увійти в базу не можна." : "До нього можна повернутися, якщо проба не вдалася."}</p>
+    ${r.ok === false ? `<div class="errbox">${esc(r.error)}</div>` : r.server ? `<div class="note" style="margin-top:12px">${esc(r.note)}</div>` : `
+    ${state}
+    <div style="display:flex;gap:8px;margin:16px 0 6px"><input id="snNote" style="flex:1" placeholder="Навіщо цей знімок (необовʼязково)" value="${esc(keep)}" aria-label="Примітка до знімка"><button class="btn primary" ${dis} onclick="snapDo('create')">Зробити знімок</button></div>
+    ${list || '<p class="muted" style="margin:14px 0">Знімків ще немає.</p>'}
+    ${r.prod ? '<p class="muted" style="margin:14px 0 0">Повертати робочу базу до знімка Пульт не буде: закрийте 1С у всіх і замініть файл бази вручну.</p>' : `<h3 style="margin-top:22px">Свіжа копія від клієнта</h3>
+    <p class="muted" style="margin:4px 0 10px">Виберіть файл 1Cv8.1CD або вивантаження .dt. Теперішній вміст копії збережеться знімком, а регламентні завдання (обміни, пошта) у новій буде вимкнено.</p>
+    <button class="btn" ${dis} onclick="snapRefresh()">Оновити копію з архіву…</button>`}`}
+    <div class="actions"><button class="btn" ${r.dir ? "" : "disabled"} onclick="api.open_path('${jsq(r.dir || "")}').then(x => x.ok || toast('Знімків ще немає'))">Відкрити папку знімків</button><button class="btn" onclick="closeSnaps()">Закрити</button></div>`;
+  if (run) snTimer = setTimeout(drawSnaps, 1500);
+}
+async function snapDo(action, arg) {
+  if (action === "restore" && !await ask("Повернути базу до знімка?", "Усі зміни, зроблені в копії після нього, зникнуть. Теперішній стан збережеться окремим знімком, тож повернення можна скасувати.", "Повернути")) return;
+  const r = await api.snapshot_run(SN, action, action === "create" ? $("snNote").value.trim() : arg);
+  if (r.ok && $("snNote")) $("snNote").value = "";
+  drawSnaps(r.ok ? "" : r.error);
+}
+async function snapRefresh() {
+  const f = await api.pick_archive(); if (!f) return;
+  if (!await ask("Замінити вміст копії?", `Новий вміст: ${f}\n\nУсе, що є в копії зараз, збережеться знімком.`, "Замінити")) return;
+  snapDo("refresh", f);
+}
+async function snapDelete(sid) {
+  if (!await ask("Видалити знімок?", "Повернути базу до нього вже не вийде.", "Видалити", true)) return;
+  const r = await api.delete_snapshot(SN, sid); drawSnaps(r.ok ? "" : r.error);
+}
+
 // ═════ Налаштування бази (вкладки) ═════
 let E = {}, etab = "conn";
-function openEditor(id) { E = JSON.parse(JSON.stringify(S.bases.find(b => b.id === id))); E.password = ""; etab = "conn"; drawEditor(); $("editor").classList.add("open"); }
+function openEditor(id) { E = JSON.parse(JSON.stringify(S.bases.find(b => b.id === id))); E.password = ""; E.role = E.prod ? "prod" : "copy"; etab = "conn"; drawEditor(); $("editor").classList.add("open"); }
 function closeEditor() { $("editor").classList.remove("open"); }
 function esave() {
   document.querySelectorAll("#editorBody [data-k]").forEach(el => {
@@ -438,10 +515,15 @@ function esave() {
     else E[k] = el.value;
   });
 }
-const radio = (k, opts) => `<div class="choice">${opts.map(([v, t, d]) => `<label><input type="radio" name="${k}" data-k="${k}" value="${v}" ${E[k] === v ? "checked" : ""} onchange="esave();drawEditor()"> ${t}${d ? `<div class="muted">${d}</div>` : ""}</label>`).join("")}</div>`;
+// Роль бази: копія чи робоча. Зміна ролі завжди починається з найменших прав.
+function setRole(e, role) {
+  e.role = role; e.prod = role === "prod"; e.copy = role === "copy";
+  withPreset(e, e.prod ? "look" : "analysis");
+}
+const radio = (k, opts, on = "esave();drawEditor()") => `<div class="choice">${opts.map(([v, t, d]) => `<label><input type="radio" name="${k}" data-k="${k}" value="${v}" ${E[k] === v ? "checked" : ""} onchange="${on}"> ${t}${d ? `<div class="muted">${d}</div>` : ""}</label>`).join("")}</div>`;
 const input = (k, label, ph = "", hint = "") => `<div class="field"><label>${label}</label><input data-k="${k}" value="${esc(E[k] || "")}" placeholder="${esc(ph)}">${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
 function drawEditor(err) {
-  const T = { conn: "Підключення", access: "Доступ", dev: "Розробка", rules: "Правила для AI" };
+  const T = { conn: "Підключення", access: "Доступ", ...(E.prod ? {} : { dev: "Розробка" }), rules: "Правила для AI" };
   let body = "";
   if (etab === "conn") body = `
     ${input("name", "Назва")}
@@ -450,17 +532,23 @@ function drawEditor(err) {
       : `<div class="grid2">${input("server", "Сервер 1С", "127.0.0.1")}${input("ref", "Імʼя бази на сервері")}</div>`}
     <div class="grid2">${input("user", "Користувач 1С")}
       <div class="field"><label>Пароль</label><input type="password" data-k="password" placeholder="${E.has_password ? "збережено, залиште порожнім, щоб не змінювати" : "немає"}"></div></div>
+    ${E.prod ? `<div class="hint" style="margin:-8px 0 16px">${READ_USER}</div>` : ""}
     ${input("v8path", "Платформа (каталог bin)", S.default_v8path || "", "Якщо порожньо, буде остання встановлена версія. Вкажіть каталог, якщо база на старішій платформі.")}
     ${input("note", "Примітка", "УПП 1.3, звичайні форми")}
-    <label class="chk"><input type="checkbox" data-k="copy" ${E.copy ? "checked" : ""}> <b>Це копія бази, а не робоча база</b></label>
-    ${E.type === "server" && !(S.servers || []).map(s => s.toLowerCase()).includes((E.server || "").toLowerCase())
+    <div class="field"><label>Що це за база</label>${radio("role", ROLES, "esave();setRole(E,E.role);drawEditor()")}</div>
+    ${!E.prod && E.type === "server" && !(S.servers || []).map(s => s.toLowerCase()).includes((E.server || "").toLowerCase())
       ? `<label class="chk"><input type="checkbox" data-k="allow_server"> Дозволити сервер «${esc(E.server)}» (на ньому лише копії)</label>` : ""}
     <button class="btn small" onclick="etest()">Перевірити підключення</button> <span id="etest" class="muted"></span>`;
-  if (etab === "access") body = `
+  if (etab === "access" && E.prod) body = `
+    <div class="field"><label>Що дозволено асистенту</label>${switchHtml(E, p => `esave();applyPreset('${p}')`)}</div>
+    ${E.access === "entry" ? `${input("entry_objects", "Що можна вносити", "Документ.СчетНаОплатуПокупателю, Справочник.Контрагенты", "Імена з конфігурації через кому. «Документ.*» означає всі документи. Порожньо: будь-які довідники й документи.")}
+    <label class="chk"><input type="checkbox" data-k="entry_post" ${E.entry_post ? "checked" : ""}> <span>Дозволити проводити документи<div class="muted">Без позначки документ запишеться непроведеним, а проведе його людина в 1С.</div></span></label>` : ""}
+    <div class="note">Кожен пакет даних ви побачите тут цілком і дозволите окремо. Внесене можна скасувати, доки запис ніхто не змінив. ${CLOUD}</div>`;
+  if (etab === "access" && !E.prod) body = `
     <div class="field"><label>Що дозволено асистенту</label>${switchHtml(E, p => `esave();applyPreset('${p}')`)}</div>
     <details ${presetOf(E) ? "" : "open"}><summary>Налаштувати кожне право окремо</summary>
-    <div class="field"><label>Дані</label>${radio("access", [["read", "Лише читання", "структура, запити, аналіз"], ["data", "Зміна даних", "спершу пробний запуск, потім застосування; усе записується в журнал"]])}</div>
-    ${E.access === "data" ? `<div class="field"><label>Підтвердження змін даних</label>${radio("confirm", [["each", "Питати щоразу", "кожну зміну ви схвалюєте в Пульті, де видно весь код"], ["none", "Не питати", "після успішного пробного запуску агент застосовує зміну сам"]])}</div>` : ""}
+    <div class="field"><label>Дані</label>${radio("access", [["read", "Лише читання", "структура, запити, аналіз"], ["entry", "Внесення", "довідники й документи готовими полями, без коду"], ["data", "Зміна даних", "спершу пробний запуск, потім застосування; усе записується в журнал"]])}</div>
+    ${E.access !== "read" ? `<div class="field"><label>Підтвердження змін даних</label>${radio("confirm", [["each", "Питати щоразу", "кожну зміну ви схвалюєте в Пульті, де видно весь код"], ["none", "Не питати", "після успішного пробного запуску агент застосовує зміну сам"]])}</div>` : ""}
     <div class="field"><label>Конфігурація</label>${radio("config_access", [["none", "Не чіпати"], ["read", "Аналіз", "вивантажувати й читати"], ["edit", "Правки у файлах", "змінювати XML, у базу не завантажувати"], ["load", "Завантаження в базу", "після перевірок, лише в цю копію"]])}</div>
     <label class="chk"><input type="checkbox" data-k="extensions" ${E.extensions ? "checked" : ""}> Дозволити встановлювати в базу розширення й зовнішні обробки</label></details>
     <details ${E.run_epf && E.run_epf !== "off" ? "open" : ""}><summary>Запуск обробок у клієнті 1С (Конвертація даних, правила обміну)</summary>
@@ -497,9 +585,17 @@ function drawEditor(err) {
     <div class="tabs">${Object.entries(T).map(([k, t]) => `<button class="${k === etab ? "on" : ""}" onclick="esave();etab='${k}';drawEditor()">${t}</button>`).join("")}</div>
     ${body}${err ? `<div class="errbox">${esc(err)}</div>` : ""}
     <div class="actions"><button class="btn" onclick="closeEditor()">Скасувати</button>
-      <span><label class="chk" style="display:inline-flex;margin-right:12px"><input type="checkbox" id="regen" checked> оновити файли проєкту</label>
+      <span>${E.prod ? "" : `<label class="chk" style="display:inline-flex;margin-right:12px"><input type="checkbox" id="regen" checked> оновити файли проєкту</label>`}
       <button class="btn primary" onclick="esubmit()">Зберегти</button></span></div>`;
 }
+const ROLES = [["copy", "Копія", "для розробки й спроб; помилка тут не зашкодить обліку"], ["prod", "Робоча база", "у ній ведуть облік; асистент лише дивиться або вносить дані з вашого дозволу"]];
+const CLOUD = "Дані, які прочитає асистент, обробляє хмарна модель ШІ.";
+const READ_USER = "Надійніше завести в 1С окремого користувача для асистента з правами лише на те, що йому треба: тоді зайве заборонить і сама 1С.";
+const PROD_PRESETS = [
+  { id: "look", t: "Лише дивитись", d: "Відповідає на питання й будує вибірки. Записати нічого не може.", v: { access: "read" } },
+  { id: "entry", t: "Вносити з дозволу", d: "Готує довідники й документи, а записує лише після вашого дозволу.", v: { access: "entry" } },
+];
+const presetsOf = e => e.prod ? PROD_PRESETS : PRESETS;
 const PRESETS = [
   { id: "analysis", t: "Дивитись", d: "Читає дані й конфігурацію. Нічого не змінює.",
     v: { access: "read", confirm: "each", config_access: "read", extensions: false, run_epf: "off" } },
@@ -511,12 +607,13 @@ const PRESETS = [
     v: { access: "data", confirm: "none", config_access: "load", extensions: true, run_epf: "free" } },
 ];
 // «З дозволу» без налаштованого запуску обробок — той самий рівень: обробки все одно без дозволу не запустяться
-const presetOf = e => (PRESETS.find(p => Object.entries(p.v).every(([k, v]) => {
+const presetOf = e => (presetsOf(e).find(p => Object.entries(p.v).every(([k, v]) => {
   const x = k === "run_epf" ? e[k] || "off" : e[k] ?? "";
   return x === v || (k === "run_epf" && p.id === "full" && x === "off");
 })) || {}).id || "";
 function withPreset(e, id) {
-  Object.assign(e, PRESETS.find(p => p.id === id).v);
+  Object.assign(e, presetsOf(e).find(p => p.id === id).v);
+  if (e.prod) return Object.assign(e, { confirm: "each", config_access: "none", extensions: false, run_epf: "off", exchange_dir: "" });
   if (e.run_epf !== "off" && !e.exchange_dir && e.project_dir) e.exchange_dir = e.project_dir + "\\exchange";
   return e;
 }
@@ -536,16 +633,17 @@ async function ebrowse(k) { esave(); const p = await api.browse_folder(); if (p)
 async function etest() { esave(); $("etest").textContent = "Підключаюсь…"; const r = await api.test_new(E); $("etest").textContent = r.ok ? `✓ «${r.synonym || r.config}» ${r.version || ""}, форми: ${r.forms}` : "✗ " + r.error; if (r.ok) E.info = { config: r.config, synonym: r.synonym, version: r.version, platform: r.platform, compatibility: r.compatibility, forms: r.forms, checked: new Date().toISOString().slice(0, 19) }; }
 async function esubmit() {
   esave();
-  const regen = $("regen").checked;
+  const regen = !!$("regen")?.checked;
   const orig = S.bases.find(b => b.id === E.id) || {};
+  if (orig.prod && E.copy && !await ask("Це точно копія?", `Було позначено, що в «${E.name}» ведуть облік. У копії асистент зможе змінювати дані й конфігурацію, якщо ви дасте йому такі права.\n\n${E.type === "server" ? `${E.server} / ${E.ref}` : E.path}`, "Так, це копія", true)) return;
   const connChanged = !!E.password || ["type", "path", "server", "ref", "user", "v8path"].some(k => (E[k] || "") !== (orig[k] || ""));
-  if (connChanged && E.copy) {  // неправильний пароль чи шлях краще побачити зараз, а не під час роботи агента
+  if (connChanged && (E.copy || E.prod)) {  // неправильний пароль чи шлях краще побачити зараз, а не під час роботи агента
     toast("Перевіряю вхід у базу…");
     const t = await api.test_new(E);
     if (t.ok) E.info = { config: t.config, synonym: t.synonym, version: t.version, platform: t.platform, compatibility: t.compatibility, forms: t.forms, checked: new Date().toISOString().slice(0, 19) };
     else if (!await ask("Увійти в базу не вдалося", t.error + "\n\nЗберегти ці дані все одно?", "Зберегти")) return drawEditor("Не вдалося увійти: " + t.error);
   }
-  const data = { ...E }; delete data.info; if (E.info?.checked) data.info = E.info;
+  const data = { ...E }; delete data.info; delete data.role; delete data.conflict; if (E.info?.checked) data.info = E.info;
   const r = await api.save_base(data);
   if (!r.ok) return drawEditor(r.error);
   closeEditor(); toast("Збережено");
@@ -558,7 +656,7 @@ let step = 1, W = {}, PROBE = null;
 const translit = s => s.toLowerCase().replace(/\(.*?\)/g, "").split("").map(c => ({ а: "a", б: "b", в: "v", г: "h", ґ: "g", д: "d", е: "e", є: "ie", ж: "zh", з: "z", и: "y", і: "i", ї: "i", й: "i", к: "k", л: "l", м: "m", н: "n", о: "o", п: "p", р: "r", с: "s", т: "t", у: "u", ф: "f", х: "kh", ц: "ts", ч: "ch", ш: "sh", щ: "shch", ь: "", ю: "iu", я: "ia", ы: "y", э: "e", ё: "e", ъ: "" }[c] ?? c)).join("").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30);
 function openWizard(fromRegistry) {
   step = 1; PROBE = null;
-  W = { is_new: true, id: "", name: "", type: "file", path: "", server: "", ref: "", user: "", password: "", copy: false, access: "read", confirm: "each", config_access: "read", extensions: false, run_epf: "off",
+  W = { is_new: true, id: "", name: "", type: "file", path: "", server: "", ref: "", user: "", password: "", role: "", cloud_ok: false, copy: false, prod: false, entry_objects: "", entry_post: false, access: "read", confirm: "each", config_access: "read", extensions: false, run_epf: "off",
         allow_server: false, manual: false, level: "analysis", pick: "" };
   KNOWN = null; drawWizard(); $("wizard").classList.add("open");
   api.launcher_bases().then(r => {
@@ -578,26 +676,28 @@ function closeWizard() { $("wizard").classList.remove("open"); }
 function save() { document.querySelectorAll("#wizardBody [data-k]").forEach(el => { if (el.type === "checkbox") W[el.dataset.k] = el.checked; else if (el.type === "radio") { if (el.checked) W[el.dataset.k] = el.value; } else W[el.dataset.k] = el.type === "password" ? el.value : el.value.trim(); }); }
 function pickBase(i) {
   save(); const b = KNOWN[i];
-  Object.assign(W, { pick: keyOf(b), type: b.type || "file", path: b.path || "", server: b.server || "", ref: b.ref || "", user: b.user || W.user, name: b.name || "", id: b.reg ? b.id : "", fixedId: !!b.reg, has_password: !!b.reg, copy: false, allow_server: false });
+  Object.assign(W, { pick: keyOf(b), type: b.type || "file", path: b.path || "", server: b.server || "", ref: b.ref || "", user: b.user || W.user, name: b.name || "", id: b.reg ? b.id : "", fixedId: !!b.reg, has_password: !!b.reg, role: "", cloud_ok: false, copy: false, prod: false, allow_server: false });
   const top = document.querySelector("#wizardBody .picker")?.scrollTop || 0;
   drawWizard(); const l = document.querySelector("#wizardBody .picker"); if (l) l.scrollTop = top;
 }
 const filterPicker = s => document.querySelectorAll("#wizardBody .picker button").forEach(b => { b.style.display = b.textContent.toLowerCase().includes(s.toLowerCase()) ? "" : "none"; });
-const newServer = () => W.type === "server" && W.server && !(S.servers || []).map(s => s.toLowerCase()).includes(W.server.toLowerCase());
+const newServer = () => W.role === "copy" && W.type === "server" && W.server && !(S.servers || []).map(s => s.toLowerCase()).includes(W.server.toLowerCase());
 function drawWizard(err) {
   const body = $("wizardBody"), errHtml = err ? `<div class="errbox">${esc(err)}</div>` : "", chosen = W.manual || W.pick;
   if (step === 1) body.innerHTML = `
-    <h2>Яку копію додати?</h2><p class="muted" style="margin:4px 0 16px">${W.manual ? "Вкажіть, де лежить копія." : "Бази зі списку 1С на цьому компʼютері."}</p>
+    <h2>Яку базу додати?</h2><p class="muted" style="margin:4px 0 16px">${W.manual ? "Вкажіть, де вона лежить." : "Бази зі списку 1С на цьому компʼютері."}</p>
     ${W.manual ? `<div class="field choice">
         <label><input type="radio" name="t" data-k="type" value="file" ${W.type === "file" ? "checked" : ""} onchange="save();drawWizard()"> Файлова<div class="muted">папка з файлом 1Cv8.1CD</div></label>
         <label><input type="radio" name="t" data-k="type" value="server" ${W.type === "server" ? "checked" : ""} onchange="save();drawWizard()"> На сервері<div class="muted">MS SQL або PostgreSQL</div></label></div>
-      ${W.type === "file" ? `<div class="field"><label for="wPath">Папка бази</label><div style="display:flex;gap:6px"><input id="wPath" data-k="path" value="${esc(W.path)}" placeholder="D:\\Бази\\Назва копії"><button class="btn" onclick="browse()">Огляд…</button></div></div>`
+      ${W.type === "file" ? `<div class="field"><label for="wPath">Папка бази</label><div style="display:flex;gap:6px"><input id="wPath" data-k="path" value="${esc(W.path)}" placeholder="D:\\Бази\\Назва бази"><button class="btn" onclick="browse()">Огляд…</button></div></div>`
         : `<div class="grid2"><div class="field"><label for="wSrv">Сервер 1С</label><input id="wSrv" data-k="server" value="${esc(W.server)}" placeholder="127.0.0.1" onchange="save();drawWizard()"></div><div class="field"><label for="wRef">Імʼя бази</label><input id="wRef" data-k="ref" value="${esc(W.ref)}" placeholder="DEMO_copy"></div></div>`}`
       : KNOWN ? `${KNOWN.length > 8 ? '<input style="width:100%;margin-bottom:8px" placeholder="Знайти базу" aria-label="Знайти базу" oninput="filterPicker(this.value)">' : ""}<div class="picker">${KNOWN.map((b, i) => `<button class="${W.pick === keyOf(b) ? "on" : ""}" onclick="pickBase(${i})"><b>${esc(b.name)}</b><div class="muted">${esc(whereOf(b))}</div></button>`).join("")}</div>` : '<div class="empty">Читаю список баз…</div>'}
     ${KNOWN?.length ? `<p style="margin:10px 0 16px"><button class="link" onclick="save();W.manual=!W.manual;W.pick='';drawWizard()">${W.manual ? "Вибрати зі списку 1С" : "Немає в списку? Вказати вручну"}</button></p>` : ""}
     ${chosen ? `<div class="grid2"><div class="field"><label for="wUser">Користувач 1С</label><input id="wUser" data-k="user" value="${esc(W.user)}" placeholder="Адміністратор"></div>
       <div class="field"><label for="wPwd">Пароль</label><input id="wPwd" type="password" data-k="password" value="${esc(W.password)}" placeholder="${W.has_password ? "збережено раніше" : "якщо є"}"></div></div>
-      <div class="note big"><label class="chk"><input type="checkbox" data-k="copy" ${W.copy ? "checked" : ""}> <span><b>Це копія, а не робоча база.</b> Дані з неї обробляє хмарна модель ШІ, а помилка агента не має зашкодити обліку.</span></label>
+      <div class="field"><label>Що це за база?</label><div class="choice">${ROLES.map(([v, t, d]) => `<label><input type="radio" name="role" data-k="role" value="${v}" ${W.role === v ? "checked" : ""} onchange="save();wizardRole()"> <b>${t}</b><div class="muted">${d}</div></label>`).join("")}</div></div>
+      <div class="note big" ${W.role ? "" : 'style="display:none"'}><label class="chk" ${W.role === "prod" ? "" : 'style="display:none"'}><input type="checkbox" data-k="cloud_ok" ${W.cloud_ok ? "checked" : ""}> <span><b>Власник бази згоден.</b> ${CLOUD} У робочій базі це справжні контрагенти, суми й персональні дані.</span></label>
+      ${W.role === "prod" ? `<div style="margin:8px 0 0">${READ_USER}</div>` : `<div>${CLOUD}</div>`}
       ${newServer() ? `<label class="chk" style="margin-top:8px"><input type="checkbox" data-k="allow_server" ${W.allow_server ? "checked" : ""}> <span>Дозволити сервер <b>${esc(W.server)}</b>: асистент працюватиме лише з копіями на ньому.</span></label>` : ""}</div>` : ""}
     ${errHtml}
     <div class="actions"><button class="btn" onclick="closeWizard()">Скасувати</button>
@@ -608,18 +708,22 @@ function drawWizard(err) {
       <h2>Що дозволити асистенту?</h2><p style="margin:4px 0 16px"></p>
       ${p ? `<div class="result ok">Підключення є: ${esc(p.synonym || p.config)} ${esc(p.version || "")}</div>` : `<div class="note">Підключитися не вдалося, тож базу буде додано без перевірки.</div>`}
       <div class="field"><label for="wName">Назва</label><input id="wName" data-k="name" value="${esc(W.name)}"></div>
-      <div class="field"><label>Права</label><div class="choice col">${PRESETS.map(x => `<label><input type="radio" name="lvl" data-k="level" value="${x.id}" ${W.level === x.id ? "checked" : ""}><b>${x.t}</b><div class="muted">${x.d}</div></label>`).join("")}</div>
+      <div class="field"><label>Права</label><div class="choice col">${presetsOf(W).map(x => `<label><input type="radio" name="lvl" data-k="level" value="${x.id}" ${W.level === x.id ? "checked" : ""}><b>${x.t}</b><div class="muted">${x.d}</div></label>`).join("")}</div>
         <div class="hint">Змінити можна будь-коли перемикачем на головній.</div></div>
+      ${W.prod ? `${p?.full_rights ? '<div class="note">Користувач 1С, якого ви вказали, має повні права. Асистент у робочій базі однаково нічого не запише без дозволу, але окремий користувач з меншими правами надійніший.</div>' : ""}
+      <div class="field"><label for="wObj">Що можна вносити (якщо дозволите)</label><input id="wObj" data-k="entry_objects" value="${esc(W.entry_objects)}" placeholder="Документ.СчетНаОплатуПокупателю, Справочник.Контрагенты"><div class="hint">Імена з конфігурації через кому. Порожньо: будь-які довідники й документи.</div></div>` : ""}
       ${errHtml}
       <div class="actions"><button class="btn" onclick="save();step=1;drawWizard()">Назад</button><button class="btn primary" id="addBtn" onclick="finishWizard()">Додати базу</button></div>`;
   }
 }
+function wizardRole() { W.prod = W.role === "prod"; W.copy = W.role === "copy"; W.level = W.prod ? "look" : "analysis"; const l = document.querySelector("#wizardBody .picker"), top = l?.scrollTop || 0; drawWizard(); const n = document.querySelector("#wizardBody .picker"); if (n) n.scrollTop = top; }
 async function browse() { save(); const p = await api.browse_folder(); if (p) { W.path = p; drawWizard(); } }
 async function probe(skip) {
   save();
   if (W.type === "file" ? !W.path : !W.server || !W.ref) return drawWizard(W.type === "file" ? "Вкажіть папку бази." : "Вкажіть сервер та імʼя бази.");
-  // спершу підтвердження, що це копія, і лише потім підключення
-  if (!W.copy) return drawWizard("Поставте позначку, що це копія. Без неї асистент до бази не підключається.");
+  // спершу людина каже, що це за база, і лише потім підключення
+  if (!W.role) return drawWizard("Виберіть, що це за база: копія чи робоча. Без цього асистент до неї не підключається.");
+  if (W.prod && !W.cloud_ok) return drawWizard("Підтвердіть згоду власника бази на обробку даних моделлю ШІ.");
   if (newServer() && !W.allow_server) return drawWizard("Дозвольте сервер: на ньому мають бути копії, з якими працюватиме асистент.");
   if (!skip) {
     const b = $("probeBtn"); b.textContent = "Підключаюсь до 1С…"; b.disabled = true;
@@ -631,7 +735,7 @@ async function probe(skip) {
     }
     PROBE = r;
   }
-  if (!W.name) W.name = PROBE?.synonym ? PROBE.synonym + " (копія)" : W.ref || W.path.split(/[\\/]/).filter(Boolean).pop() || "База";
+  if (!W.name) W.name = PROBE?.synonym ? PROBE.synonym + (W.prod ? "" : " (копія)") : W.ref || W.path.split(/[\\/]/).filter(Boolean).pop() || "База";
   step = 2; drawWizard();
 }
 async function finishWizard() {
@@ -645,11 +749,12 @@ async function finishWizard() {
   const info = PROBE ? { config: PROBE.config, synonym: PROBE.synonym, version: PROBE.version, platform: PROBE.platform, compatibility: PROBE.compatibility, forms: PROBE.forms, checked: new Date().toISOString().slice(0, 19) } : null;
   const data = withPreset({ ...W, info }, W.level);
 
-  for (const k of ["fixedId", "has_password", "manual", "level", "pick", "reg"]) delete data[k];
+  for (const k of ["fixedId", "has_password", "manual", "level", "pick", "reg", "role", "cloud_ok"]) delete data[k];
   $("addBtn").disabled = true;
   const r = await api.save_base(data);
   if (!r.ok) return drawWizard(r.error);
   closeWizard(); await render("bases");
+  if (W.prod) return toast("Базу додано. Можна питати агента про її дані.");
   toast("Базу додано. Готую для неї робочу папку…");
   const g = await api.generate_project(W.id);
   toast(g.ok ? "Базу додано. Можна писати агенту." : "Базу додано, але робочу папку не підготовлено: " + g.error);
@@ -659,7 +764,7 @@ async function finishWizard() {
 // Картка показує все, що схвалює людина: саму базу, усі зміни «було → стане» або повний код.
 const fmtTime = ts => { const d = new Date(ts); return isNaN(d) ? "" : d.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" }); };
 const reqVal = (k, v) => k === "access" ? (accessLabel[v] || [v])[0] : k === "config_access" ? (cfgLabel[v] || v)
-  : k === "confirm" ? ({ each: "питати щоразу", none: "не питати" }[v] || v) : k === "run_epf" ? (epfLabel[v] || epfLabel.off)
+  : k === "entry_objects" ? (v || "будь-які довідники й документи") : k === "confirm" ? ({ each: "питати щоразу", none: "не питати" }[v] || v) : k === "run_epf" ? (epfLabel[v] || epfLabel.off)
   : v === "" || v == null ? "—" : fmtVal(v);
 function reqIdentity(b) {
   return `<div class="reqbase"><div class="muted">${b.type === "server" ? "Сервер і база" : "Каталог бази"}</div>
@@ -698,25 +803,31 @@ function reqEpf(q) {
       <tr><td>Режим клієнта</td><td colspan="2">${r.run_mode === "ordinary" ? "звичайний застосунок" : "керований застосунок"}</td></tr></table>
     <div class="errbox">Обробка виконується з правами користувача 1С і технічно не обмежена каталогом обміну: може читати й писати будь-які файли та змінювати дані копії. Дозволяйте лише обробку, яку ви перевірили, і лише цей файл (хеш вище).</div>`;
 }
+function reqAction(q) {
+  const a = q.action || {};
+  return `<div style="margin-top:10px"><b>${esc(a.title)}</b></div><ul>${(a.details || []).map(x => `<li style="word-break:break-word">${esc(x)}</li>`).join("")}</ul>`;
+}
 function reqCard(q) {
-    const pending = q.status === "pending", code = q.kind === "code", epf = q.kind === "epf";
+    const pending = q.status === "pending", code = q.kind === "code", epf = q.kind === "epf", data = q.kind === "data", act = q.kind === "action", once = code || epf || data || act;
     const st = { pending: ["чекає рішення", "warn"], approved: ["дозволено", "ok"], used: ["дозволено й використано", "ok"], rejected: ["відхилено", "grey"],
                  stale: ["скасовано", "grey"], merged: ["обʼєднано", "grey"] }[q.status] || [q.status, "grey"];
-    const isNew = !code && !epf && q.before && !q.before.copy && q.after?.copy;
+    const isNew = !once && q.before && !q.before.copy && q.after?.copy;
     return `<div class="req ${pending ? "pending" : ""}">
-      <div style="display:flex;justify-content:space-between"><b>${code ? "Зміна даних у базі" : epf ? "Запуск обробки в базі" : "База"} «${esc(q.base)}»${isNew ? " (нова)" : ""}</b>
+      <div style="display:flex;justify-content:space-between"><b>${code ? "Зміна даних у базі" : data ? "Внесення даних у базу" : act ? "Дія з базою" : epf ? "Запуск обробки в базі" : "База"} «${esc(q.base)}»${isNew ? " (нова)" : ""}${q.before?.prod ? ' <span class="pill prod">робоча</span>' : ""}</b>
         <span class="pill ${st[1]}">${esc(st[0])}</span></div>
-      <div class="muted">${fmtTs(q.ts)} · запит з чату${(code || epf) && pending ? ` · діє до ${fmtTime(q.expires)}` : ""}</div>
+      <div class="muted">${fmtTs(q.ts)} · запит з чату${once && pending ? ` · діє до ${fmtTime(q.expires)}` : ""}</div>
       ${q.reason ? `<div class="muted">${esc(q.reason)}</div>` : ""}
-      ${q.before ? reqIdentity(code || epf ? q.before : (q.after || q.before)) : ""}
-      ${code ? reqCode(q) : epf ? reqEpf(q) : reqChanges(q)}
+      ${q.before ? reqIdentity(once ? q.before : (q.after || q.before)) : ""}
+      ${code ? reqCode(q) : data ? `<pre class="reqtext">${esc(q.code || "")}</pre>` : act ? reqAction(q) : epf ? reqEpf(q) : reqChanges(q)}
       ${pending && isNew ? `<div class="grid2"><div class="field"><label>Користувач 1С</label><input id="u-${q.id}" value="${esc(q.after.user || "")}"></div>
         <div class="field"><label>Пароль (вводите лише ви)</label><input type="password" id="p-${q.id}"></div></div>` : ""}
-      ${pending ? `<div class="note" style="margin:8px 0">${code ? "Дозвіл одноразовий: лише для цього коду й цієї бази. Прочитайте весь код перед рішенням."
+      ${pending ? `<div class="note" style="margin:10px 0">${code ? "Дозвіл одноразовий: лише для цього коду й цієї бази. Прочитайте весь код перед рішенням."
+          : data ? "Дозвіл одноразовий: у базу запишеться саме те, що ви бачите. Перевірте суми, дати й контрагентів."
+          : act ? "Дозвіл одноразовий: лише для цієї дії."
           : epf ? (q.run_epf === "allowed" ? "Після дозволу ця версія обробки (цей хеш) запускатиметься в цій базі без питань. Змінений файл знову потребуватиме дозволу."
                                            : "Дозвіл одноразовий: лише цей запуск цієї обробки з цим параметром.")
           : `Дозволяйте, лише якщо самі просили про це в чаті${isNew ? ", а <b>шлях або сервер та імʼя вище належать саме вашій копії</b>" : ""}.`}</div>
-        <button class="btn primary" onclick="decide('${q.id}',true)">${code ? "Застосувати зміну" : epf ? "Дозволити запуск" : "Дозволити"}</button> <button class="btn" onclick="decide('${q.id}',false)">Відхилити</button>` : ""}
+        <button class="btn primary" onclick="decide('${q.id}',true)">${code ? "Застосувати зміну" : data ? (/^.*\n(?:Навіщо.*\n)?\nСкасувати/.test(q.code || "") ? "Скасувати внесене" : "Внести дані") : epf ? "Дозволити запуск" : "Дозволити"}</button> <button class="btn" onclick="decide('${q.id}',false)">Відхилити</button>` : ""}
     </div>`;
   }
 async function pageRequests() {
@@ -740,7 +851,8 @@ let LOG = [];
 function eventKind(e) {
   if (e.error) return "blocked";
   if (e.tool === "apply_code" || e.tool === "enterprise_run" || e.tool === "enterprise_run_done") return "change";
-  if (e.tool === "preview_code") return "preview";
+  if (/^(base|panel_snapshot)_(restore|refresh)$|^(designer_load|jobs_off)$/.test(e.tool || "")) return "change";
+  if (e.tool === "preview_code" || e.tool === "enter_data" || e.tool === "post_test") return "preview";
   if (/^(settings_|panel_|project_files)/.test(e.tool || "")) return "settings";
   return "read";
 }
@@ -758,6 +870,8 @@ function eventText(e) {
   if (e.tool === "panel_request") return `${t}: ${e.approved ? "дозволено" : "відхилено"}`;
   if (e.tool === "enterprise_run") return e.waiting ? `${t}: ${e.epf}, чекає дозволу в Пульті` : `${t}: ${e.epf}${e.param ? " · " + e.param : ""}`;
   if (e.tool === "enterprise_run_done") return `${t}: ${e.epf}, ${({ done: "успішно", error: "з помилкою", timeout: "перевищено час, процес завершено" })[e.result] || e.result}, файлів ${e.files ?? 0}`;
+  if (e.tool === "jobs_off") return `${t}: ${e.disabled ?? 0}`;
+  if (e.result && /^(base_|panel_snapshot_|designer_)/.test(e.tool)) return `${t}: ${({ done: "успішно", error: "не вдалося" })[e.result] || e.result}`;
   if (e.requested && Object.keys(e.requested).length) return `${t} (частина змін чекає підтвердження)`;
   return t;
 }
@@ -836,16 +950,19 @@ async function pageSettings() {
       <button class="btn primary" onclick="moveData()">${s.has_data_dir ? "Перенести в інший каталог…" : "Зібрати дані в каталозі…"}</button>
       <div class="kv" style="margin-top:12px"><div>Налаштування</div><div><code>${esc(s.config)}</code></div><div>Реєстр баз</div><div><code>${esc(s.registry)}</code></div>
         <div>Програма</div><div><code>${esc(s.install_dir)}</code> · версія ${esc(s.version)}</div></div></div>
-    <div class="card" style="margin-bottom:14px"><h3>Дозволені сервери 1С</h3>
-      <div class="muted">Асистент підключається до клієнт-серверних баз лише на цих серверах. Додавайте сервер, тільки якщо з асистентом працюватимуть лише копії на ньому. По одному серверу на рядок.</div>
+    <div class="card" style="margin-bottom:14px"><h3>Сервери з копіями баз</h3>
+      <div class="muted">До копій на інших серверах асистент не підключається. Робочі бази сюди не входять: кожну додають окремо. По одному серверу на рядок.</div>
       <textarea id="servers" style="min-height:80px;margin-top:8px">${esc((s.servers || []).join("\n"))}</textarea></div>
+    <div class="card" style="margin-bottom:14px"><h3>Знімки баз</h3>
+      <div class="grid2"><div class="field"><label>Каталог знімків</label><input id="snDir" value="${esc(s.snapshots_dir)}" placeholder="поруч із базою, папка _Знімки"><div class="hint">Повний шлях. На диску потрібне місце на цілу базу.</div></div>
+        <div class="field"><label>Скільки останніх знімків бази зберігати</label><input id="snKeep" type="number" min="1" max="20" value="${s.snapshots_keep}"></div></div></div>
     <div class="card"><h3>Ліміти відповідей</h3>
       <div class="grid2"><div class="field"><label>Рядків у результаті запиту</label><input id="limRows" type="number" value="${s.limits.rows}"></div>
         <div class="field"><label>Символів у комірці</label><input id="limCell" type="number" value="${s.limits.cell_chars}"></div></div>
       <button class="btn primary" onclick="saveSettings()">Зберегти</button></div>`;
 }
 async function saveSettings() {
-  const r = await api.save_settings({ servers: $("servers").value.split(/\r?\n/), limits: { rows: +$("limRows").value, cell_chars: +$("limCell").value } });
+  const r = await api.save_settings({ servers: $("servers").value.split(/\r?\n/), snapshots_dir: $("snDir").value, snapshots_keep: +$("snKeep").value, limits: { rows: +$("limRows").value, cell_chars: +$("limCell").value } });
   toast(r.ok ? "Збережено" : "Помилка: " + r.error);
 }
 async function moveData() {
@@ -926,7 +1043,7 @@ async function start(real) {
 window.addEventListener("pywebviewready", () => start(true));
 setTimeout(() => { if (!window.pywebview) start(false); }, 1500);
 // Esc закриває вікно без збереження
-document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("ask").classList.contains("open")) { closeWizard(); closeEditor(); closeMenus(); } });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("ask").classList.contains("open")) { closeWizard(); closeEditor(); closeSnaps(); closeMenus(); } });
 </script>
 </body>
 </html>
